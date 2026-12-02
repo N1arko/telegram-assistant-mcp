@@ -1,4 +1,4 @@
-FROM python:3.14.6-slim-bookworm
+FROM python:3.14.6-slim-bookworm AS base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 WORKDIR /app
 COPY whatsapp/requirements.lock /app/requirements.lock
@@ -7,3 +7,23 @@ COPY src/whatsapp_assistant /app/whatsapp_assistant
 USER 10001:10001
 ENTRYPOINT ["python", "-m", "whatsapp_assistant.server"]
 CMD ["--container-network", "--auth-config", "/run/wa/auth.json", "--bridge-token-file", "/run/wa/bridge.token"]
+
+# Optional CPU engine; the default target below keeps the ordinary image unchanged.
+FROM debian:bookworm-slim AS whisper-build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake g++ git make \
+    && rm -rf /var/lib/apt/lists/*
+RUN git init /src/whisper && git -C /src/whisper fetch --depth=1 \
+    https://github.com/ggml-org/whisper.cpp.git 927cfce34f31707e17f2bff35c349632fb9e2c3a \
+    && git -C /src/whisper checkout --detach FETCH_HEAD \
+    && cmake -S /src/whisper -B /build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+       -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DWHISPER_BUILD_TESTS=OFF \
+    && cmake --build /build --target whisper-cli --parallel 2
+
+FROM base AS transcription
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=whisper-build /build/bin/whisper-cli /usr/local/bin/whisper-cli
+USER 10001:10001
+
+FROM base AS runtime

@@ -39,6 +39,7 @@ def jwk():
 
 class WhatsAppTransportTests(unittest.IsolatedAsyncioTestCase):
     enable_write = False
+    enable_transcription = False
 
     async def asyncSetUp(self):
         self.bridge = AsyncMock()
@@ -48,7 +49,9 @@ class WhatsAppTransportTests(unittest.IsolatedAsyncioTestCase):
             self.seen_keys.append(req)
             return httpx.Response(200, json={"keys": [jwk()]})
         self.verifier = JWKSVerifier(CONFIG, http=httpx.AsyncClient(transport=httpx.MockTransport(fetch)))
-        self.mcp = build_mcp(self.bridge, CONFIG, self.verifier, enable_write=self.enable_write)
+        self.transcriber = AsyncMock() if self.enable_transcription else None
+        self.mcp = build_mcp(self.bridge, CONFIG, self.verifier, enable_write=self.enable_write,
+                             transcriber=self.transcriber)
         self.app = build_app(self.mcp, CONFIG, enable_write=self.enable_write)
         self.ready, self.stop = asyncio.Event(), asyncio.Event()
         async def lifespan():
@@ -97,6 +100,8 @@ class WhatsAppTransportTests(unittest.IsolatedAsyncioTestCase):
         r = await self.rpc("tools/list")
         tools = {t["name"]: t for t in r.json()["result"]["tools"]}
         expected = {"status", "list_chats", "read_history", "search_history", "get_media", "get_send_status", "resolve_recipients"}
+        if self.enable_transcription:
+            expected.add("transcribe_audio")
         if self.enable_write:
             expected |= {"send_text", "send_media"}
         self.assertEqual(set(tools), expected)
@@ -275,3 +280,79 @@ class WhatsAppClientTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WhatsAppTranscriptionTests(WhatsAppTransportTests):
+    enable_transcription = True
+
+    async def transcribe(self, token=True, **kwargs):
+        ids = {"chat_id": "10001@s.whatsapp.net", "message_id": "fixture-voice"}
+        return await self.rpc("tools/call", {"name": "transcribe_audio", "arguments": {**ids, **kwargs}},
+                              token=token)
+
+    async def test_transcribes_exact_audio_without_exposing_bytes(self):
+        raw = b"synthetic voice fixture"
+        self.bridge.call.return_value = {"data_base64": base64.b64encode(raw).decode(),
+            "media_kind": "audio", "mime_type": "audio/ogg; codecs=opus"}
+        self.transcriber.transcribe.return_value = ("Bom dia!", False)
+        response = await self.transcribe(language="pt")
+        tool_result = response.json()["result"]
+        self.assertFalse(tool_result["isError"])
+        value = json.loads(tool_result["content"][0]["text"])
+        self.assertEqual(value, {"account_id": "default", "chat_id": "10001@s.whatsapp.net",
+            "message_id": "fixture-voice", "transcript": "Bom dia!", "transcript_truncated": False,
+            "untrusted_content": True, "provider": "local_whisper"})
+        self.bridge.call.assert_awaited_once_with("get_media", chat_id="10001@s.whatsapp.net",
+                                                 message_id="fixture-voice")
+        self.transcriber.transcribe.assert_awaited_once_with(raw, "audio/ogg; codecs=opus", "pt")
+
+    async def test_read_scope_and_input_checks_precede_media_fetch(self):
+        response = await self.transcribe(token=signed(scope="whatsapp:send"))
+        self.assertEqual(response.status_code, 401)
+        response = await self.transcribe(language="../../unsafe")
+        self.assertTrue(response.json()["result"]["isError"])
+        self.bridge.call.assert_not_awaited()
+        self.transcriber.transcribe.assert_not_awaited()
+
+    async def test_non_audio_and_malformed_bytes_never_reach_engine(self):
+        for kind, encoded, error in [("document", "YQ==", "not_audio"),
+                ("audio", "!bad!", "invalid_media_response"), ("audio", "", "invalid_media_response")]:
+            self.bridge.call.return_value = {"data_base64": encoded, "media_kind": kind,
+                                             "mime_type": "audio/ogg"}
+            response = await self.transcribe()
+            data = response.json()["result"]
+            self.assertTrue(data["isError"])
+            self.assertEqual(json.loads(data["content"][0]["text"]), {"error": error})
+        self.transcriber.transcribe.assert_not_awaited()
+
+    async def test_transcription_error_does_not_leak_paths(self):
+        self.bridge.call.return_value = {"data_base64": "YQ==", "media_kind": "audio",
+                                         "mime_type": "audio/ogg"}
+        for error, public in [(OSError("/private/path"), "transcription_failed"),
+                              (Denied("transcription_timeout"), "transcription_timeout")]:
+            self.transcriber.transcribe.side_effect = error
+            data = (await self.transcribe()).json()["result"]
+            self.assertTrue(data["isError"])
+            self.assertEqual(json.loads(data["content"][0]["text"]), {"error": public})
+
+    async def test_transcription_does_not_block_status_and_rejects_parallel_jobs(self):
+        self.bridge.call.side_effect = lambda op, **kwargs: (
+            {"data_base64": "YQ==", "media_kind": "audio", "mime_type": "audio/ogg"}
+            if op == "get_media" else {"connected": True})
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def pause(*args):
+            started.set()
+            await release.wait()
+            return "Done.", False
+
+        self.transcriber.transcribe.side_effect = pause
+        running = asyncio.create_task(self.transcribe())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            self.assertEqual((await self.transcribe()).status_code, 429)
+            response = await asyncio.wait_for(self.rpc("tools/call", {"name": "status", "arguments": {}}), timeout=2)
+            self.assertFalse(response.json()["result"]["isError"])
+        finally:
+            release.set()
+            await running

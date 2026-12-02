@@ -1,0 +1,17 @@
+# Optional overlay. Use with the normal read-only or write-enabled account stack.
+# Supply a CPU-compatible multilingual Whisper model readable by UID 10001.
+services:
+  assistant:
+    build:
+      target: transcription
+    image: personal-whatsapp-mcp:transcription
+    environment:
+      WA_LOCAL_TRANSCRIPTION_MODEL: /run/wa-model/model.bin
+    volumes:
+      - type: bind
+        source: ${WHATSAPP_TRANSCRIPTION_MODEL:?Provide an absolute path to a verified Whisper model}
+        target: /run/wa-model/model.bin
+        read_only: true
+        bind: {create_host_path: false}
+    mem_limit: 1536m
+    cpus: 2.0
