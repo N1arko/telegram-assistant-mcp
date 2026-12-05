@@ -333,6 +333,7 @@ class Policy:
 class Quotas:
     """Reserve before RPC, including failures; SQLite survives restarts."""
     MONITOR_FIRST_DM_WINDOW_MESSAGES = 20
+    EDIT_WINDOW_SECONDS = 48 * 60 * 60
 
     def __init__(self, path: Path):
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -350,6 +351,8 @@ class Quotas:
         self.db.execute("CREATE INDEX IF NOT EXISTS attempts_lookup ON attempts(peer, at)")
         self.db.execute("CREATE INDEX IF NOT EXISTS attempts_time_lookup ON attempts(at)")
         self.db.execute("CREATE TABLE IF NOT EXISTS first_contact_attempts (peer INTEGER, message_id INTEGER, at REAL, state TEXT, PRIMARY KEY(peer,message_id))")
+        self.db.execute("CREATE TABLE IF NOT EXISTS mcp_text_sends (account INTEGER NOT NULL, peer INTEGER NOT NULL, message_id INTEGER NOT NULL, sent_at REAL NOT NULL, PRIMARY KEY(account, peer, message_id))")
+        self.db.execute("CREATE INDEX IF NOT EXISTS mcp_text_sends_time ON mcp_text_sends(sent_at)")
         self.db.execute("CREATE TABLE IF NOT EXISTS read_gate (id INTEGER PRIMARY KEY CHECK(id=1), state TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS transcription_usage (month TEXT PRIMARY KEY, seconds INTEGER NOT NULL)")
         # The incremental reader persists only peer/message IDs and opaque
@@ -410,6 +413,20 @@ class Quotas:
         except BaseException:
             self.db.rollback()
             raise
+
+    def remember_text_send(self, account, peer, message_id, now):
+        # Only a successful MCP write records provenance; never store text.
+        with self.db:
+            self.db.execute("DELETE FROM mcp_text_sends WHERE sent_at <= ?",
+                            (now - self.EDIT_WINDOW_SECONDS,))
+            self.db.execute("INSERT OR IGNORE INTO mcp_text_sends VALUES(?,?,?,?)",
+                            (account, peer, message_id, now))
+
+    def owns_recent_text_send(self, account, peer, message_id, now):
+        return self.db.execute(
+            "SELECT 1 FROM mcp_text_sends WHERE account=? AND peer=? AND message_id=? AND sent_at>? AND sent_at<=?",
+            (account, peer, message_id, now - self.EDIT_WINDOW_SECONDS, now),
+        ).fetchone() is not None
 
     def finish_first_contact(self, peer, message_id, state):
         if state not in {"sent", "unknown"}:

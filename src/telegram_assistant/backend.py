@@ -694,6 +694,20 @@ class TelethonBackend:
                                                 link_preview=False, reply_to=reply_to)
         return result.id
 
+    async def account_user_id(self):
+        from telethon import types
+        await self.activate()
+        own = await self.client.get_me(input_peer=True)
+        if not isinstance(own, types.InputPeerUser) or own.user_id <= 0:
+            raise Denied("account_identity_unavailable")
+        return own.user_id
+
+    async def edit_text(self, target, message_id, text):
+        await self.activate()
+        result = await self.client.edit_message(
+            self.peers[target], message_id, text, parse_mode=None, link_preview=False)
+        return result.id
+
     async def send_media_files(self, target, files, reply_to):
         """Send prepared local files; the service owns and removes their temp directory."""
         from telethon import types

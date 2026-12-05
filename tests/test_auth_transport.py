@@ -190,7 +190,8 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200,json={"keys":[jwk()]})
         self.verifier=JWKSVerifier(CONFIG,http=httpx.AsyncClient(transport=httpx.MockTransport(fetch_keys)))
         self.service=Service(self.fake,
-            targeted_channel_reads_enabled=getattr(self,"targeted_channel_reads_enabled",False))
+            targeted_channel_reads_enabled=getattr(self,"targeted_channel_reads_enabled",False),
+            message_edits_enabled=getattr(self,"message_edits_enabled",False))
         self.mcp=build_mcp(self.service,CONFIG,self.verifier,read_only=getattr(self,"read_only",False))
         self.app=build_app(self.mcp,CONFIG,read_only=getattr(self,"read_only",False))
         self.ready = asyncio.Event()
@@ -570,6 +571,36 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         response=await self.http.post("/mcp",headers={"Authorization":"Bearer fake-read","Accept":"application/json, text/event-stream"},
              json={"jsonrpc":"2.0","id":"x"*200,"method":"tools/list"})
         self.assertEqual(response.status_code,400)
+
+
+class EditTransportTests(unittest.IsolatedAsyncioTestCase):
+    message_edits_enabled = True
+    asyncSetUp = TransportTests.asyncSetUp
+    asyncTearDown = TransportTests.asyncTearDown
+    rpc = TransportTests.rpc
+
+    async def test_text_edit_respects_scope_and_exact_message_via_mcp(self):
+        from telegram_assistant.security import Grant, Policy, Quotas
+        with tempfile.TemporaryDirectory() as directory:
+            quotas = Quotas(Path(directory) / "quotas.sqlite")
+            self.addCleanup(quotas.close)
+            self.service.quotas = quotas
+            self.service.policy = Policy([Grant(42, None, 100, 3, 3)])
+            self.fake.account_user_id = AsyncMock(return_value=7)
+            self.fake.edit_text = AsyncMock(return_value=99)
+            self.fake.items = [dict(id=99, text="before", sender_id=7, out=True, has_media=False)]
+
+            async def call(name, args, token="fake-write"):
+                response = await self.rpc("tools/call", dict(name=name, arguments=args), token=token)
+                self.assertEqual(response.status_code, 200)
+                return json.loads(response.json()["result"]["content"][0]["text"])
+
+            args = dict(peer_id=42, message_id=99, expected_text="before", text="after")
+            self.assertEqual((await call("edit_message", args, "fake-read"))["error"], "send_scope_required")
+            self.assertEqual((await call("edit_message", args))["error"], "edit_provenance_required")
+            self.assertTrue((await call("send_message", dict(peer_id=42, text="before")))["sent"])
+            self.assertTrue((await call("edit_message", args))["edited"])
+            self.fake.edit_text.assert_awaited_once_with(42, 99, "after")
 
 
 class MiddlewareTests(unittest.IsolatedAsyncioTestCase):

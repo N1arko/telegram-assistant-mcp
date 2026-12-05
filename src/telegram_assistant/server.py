@@ -333,6 +333,21 @@ def build_mcp(service, config, verifier, *, read_only=False):
     if read_only:
         return mcp
 
+    if service.message_edits_enabled:
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+            idempotentHint=False, openWorldHint=True), meta={"securitySchemes": [
+                {"type": "oauth2", "scopes": ["telegram:read", "telegram:send"]}]})
+        async def edit_message(peer_id: StrictID, message_id: StrictID,
+                               expected_text: StrictText, text: StrictText) -> CallToolResult:
+            """Replace plain text on one exact message sent via this MCP with editing enabled.
+            Requires current user authorization for this specific edit, the write scope,
+            a current recipient grant and the exact current message text as expected_text.
+            No media, forwards, first-contact replies or messages written outside the MCP.
+            If the text changed or the result is unknown, read back and do not blindly retry.
+            """
+            return await call("edit_message", peer_id=peer_id, message_id=message_id,
+                              expected_text=expected_text, text=text)
+
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False,
         openWorldHint=True), meta={"securitySchemes": [{"type": "oauth2", "scopes": ["telegram:read", "telegram:send"]}]})
     async def send_message(peer_id: StrictID, text: StrictText, reply_to: StrictID | None = None,
@@ -585,7 +600,9 @@ async def serve(args):
             gate=RateGate(storage=quotas, startup_grace=60),
             read_only_broadcast_channel=READ_ONLY_BROADCAST_CHANNEL,
             targeted_channel_reads_enabled=getattr(args, "enable_targeted_channel_reads", False),
-            transcription=transcription, transcriber=transcriber)
+            transcription=transcription, transcriber=transcriber,
+            message_edits_enabled=(getattr(args, "enable_message_edits", False) and
+                                   not getattr(args, "read_only", False)))
         read_only = getattr(args, "read_only", False)
         mcp = build_mcp(service, auth, verifier, read_only=read_only)
         app = build_app(mcp, auth, read_only=read_only, diagnostics=diagnostics)
@@ -611,6 +628,8 @@ def main():
                         help="bootstrap serves public OAuth metadata and rejects every MCP request")
     parser.add_argument("--container-network", action="store_true", help="Bind inside isolated Docker network; never publish backend ports")
     parser.add_argument("--read-only", action="store_true", help="Expose read tools only and advertise only telegram:read")
+    parser.add_argument("--enable-message-edits", action="store_true",
+                        help="Allow editing recent plain text sent by this MCP under existing recipient grants")
     parser.add_argument("--enable-targeted-channel-reads", action="store_true",
                         help="Explicitly enable bounded reads and metadata listing for public channels (disabled by default)")
     parser.add_argument("--bootstrap-config", type=Path)

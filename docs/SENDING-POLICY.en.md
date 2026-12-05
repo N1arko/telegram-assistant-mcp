@@ -70,6 +70,17 @@ An attempted first-contact reply is reserved before sending. Replays are
 blocked; an unknown delivery outcome must be checked manually and is not
 retried automatically.
 
+## Editing sent text
+
+Off by default. With `--enable-message-edits`, `edit_message` can replace plain
+text that this MCP successfully sent while the feature was enabled in the
+last 48 hours. It requires authorization for the specific edit, the write
+scope, an active recipient grant, available quota, and the exact current
+text as `expected_text`. It cannot edit manual messages, pre-existing
+messages, media, forwards, or first-contact replies. Only account, peer
+and message IDs and send time are stored for provenance. Read back before
+deciding what to do after an unknown result; do not retry automatically.
+
 ## Local commands
 
 After installing the project, use `telegram-assistant-policy` to inspect or

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import base64
 import hashlib
 import json
@@ -35,7 +36,7 @@ READ_OPERATIONS = frozenset({
     "list_forum_topics", "get_forum_topic", "scan_updates", "view_photo", "get_audio",
     "download_attachment", "read_document", "transcribe_audio", "read_channel", "list_public_channels",
 })
-WRITE_OPERATIONS = frozenset({"send_message", "send_media"})
+WRITE_OPERATIONS = frozenset({"send_message", "send_media", "edit_message"})
 SUPPORTED_OPERATIONS = READ_OPERATIONS | WRITE_OPERATIONS
 MEDIA_OPERATIONS = frozenset({"download_attachment", "view_photo", "get_audio", "read_document", "transcribe_audio"})
 CHANNEL_USERNAME = re.compile(r"^[A-Za-z0-9_]{5,32}$", re.ASCII)
@@ -112,7 +113,7 @@ class Service:
                  *, gate=None, clock=time.time, read_only_broadcast_channel=None,
                  targeted_channel_reads_enabled=False,
                  transcription: TranscriptionConfig | None = None, transcriber=None,
-                 media_cache=None):
+                 media_cache=None, message_edits_enabled=False):
         self.backend = backend
         self.policy = policy or Policy()
         self.quotas = quotas
@@ -122,6 +123,9 @@ class Service:
         if type(targeted_channel_reads_enabled) is not bool:
             raise ValueError("targeted_channel_reads_enabled must be a bool")
         self.targeted_channel_reads_enabled = targeted_channel_reads_enabled
+        if type(message_edits_enabled) is not bool:
+            raise ValueError("message_edits_enabled must be a bool")
+        self.message_edits_enabled = message_edits_enabled
         self.transcription = transcription or TranscriptionConfig()
         self.transcriber = transcriber
         self.media_cache = media_cache or MediaCache()
@@ -136,7 +140,7 @@ class Service:
         # Tool annotations are hints, not authorization.
         if "telegram:read" not in SCOPES.get():
             return {"error": "unauthorized"}
-        if operation not in SUPPORTED_OPERATIONS:
+        if operation not in SUPPORTED_OPERATIONS or (operation == "edit_message" and not self.message_edits_enabled):
             return {"error": "unknown_tool"}
         if operation in {"read_channel", "list_public_channels"} and not self.targeted_channel_reads_enabled:
             return {"error": "channel_reads_disabled"}
@@ -173,7 +177,7 @@ class Service:
             except TimeoutError as exc:
                 diagnostics.record(operation, self.backend, "timeout", exc)
                 return {"error": ("delivery_unknown" if self._send_attempted else "send_preflight_unavailable")
-                        if operation in {"send_message", "send_media"} else
+                        if operation in WRITE_OPERATIONS else
                         ("media_timeout" if operation in MEDIA_OPERATIONS else "telegram_timeout")}
             except Exception as exc:
                 diagnostics.record(operation, self.backend, "exception", exc)
@@ -186,17 +190,22 @@ class Service:
                         "ChannelPrivateError", "ChannelInvalidError", "PeerIdInvalidError",
                         "UsernameInvalidError", "UsernameNotOccupiedError"}):
                     return {"error": "channel_not_accessible"}
-                if operation in {"send_message", "send_media"}:
+                if operation in WRITE_OPERATIONS:
                     name = type(exc).__name__
                     if name in {"ChatWriteForbiddenError", "ChatAdminRequiredError",
                                 "UserBannedInChannelError", "ChatSendPlainForbiddenError"}:
                         return {"error": "telegram_write_forbidden"}
+                    if operation == "edit_message":
+                        if name in {"MessageEditTimeExpiredError", "MessageAuthorRequiredError"}:
+                            return {"error": "telegram_edit_not_allowed"}
+                        if name == "MessageNotModifiedError":
+                            return {"error": "message_not_modified"}
                     if name in {"TopicClosedError", "TopicDeletedError"}:
                         return {"error": "topic_unavailable"}
                     if name in {"PeerIdInvalidError", "ReplyMessageIdInvalidError"}:
                         return {"error": "telegram_address_invalid"}
                 return {"error": ("delivery_unknown" if self._send_attempted else "send_preflight_unavailable")
-                        if operation in {"send_message", "send_media"} else
+                        if operation in WRITE_OPERATIONS else
                         ("media_unavailable" if operation in MEDIA_OPERATIONS else "telegram_unavailable")}
 
     async def download_attachment(self, peer_id, message_id, offset=0, expected_sha256=None):
@@ -1104,6 +1113,10 @@ class Service:
         grant = self.policy.authorize(target, text, SCOPES.get(), self.clock(),
                                       peer_type=peer_type, is_human=is_human,
                                       first_contact_verified=first_contact_verified, is_self=is_self)
+        account = None
+        if self.message_edits_enabled and not grant.first_contact:
+            account = integer(await self.backend.account_user_id(), 1, 2**63 - 1,
+                              "account_identity_unavailable")
         try:
             self.quotas.reserve(grant, self.clock(),
                                 first_contact_message_id=first_contact_message_id if grant.first_contact else None)
@@ -1124,10 +1137,58 @@ class Service:
             raise Denied("delivery_unknown")
         if grant.first_contact and first_contact_message_id is not None:
             self.quotas.finish_first_contact(target, first_contact_message_id, "sent")
+        if account is not None:
+            try:
+                self.quotas.remember_text_send(account, target, result, self.clock())
+            except sqlite3.Error as exc:
+                # Delivery is confirmed even when it cannot later be edited.
+                diagnostics.record("send_message", self.backend, "edit_provenance_unavailable", exc)
         payload = {"sent": True, "peer_id": target, "message_id": result}
         if topic_id is not None:
             payload["topic_id"] = topic_id
         return payload
+
+    async def edit_message(self, peer_id, message_id, expected_text, text):
+        if not self.message_edits_enabled:
+            raise Denied("unknown_tool")
+        target = validate_peer_id(peer_id)
+        message_id = integer(message_id, 1, 2**31 - 1)
+        candidates = self.policy.precheck(target, text, SCOPES.get(), self.clock())
+        if all(g.first_contact for g in candidates):
+            raise Denied("recipient_not_eligible")
+        try:
+            valid_expected = isinstance(expected_text, str) and 0 < len(expected_text.encode("utf-16-le")) <= 8192
+        except UnicodeError:
+            valid_expected = False
+        if not valid_expected:
+            raise Denied("invalid_expected_text")
+        if self.quotas is None:
+            raise Denied("send_quota_unavailable")
+        account = integer(await self.backend.account_user_id(), 1, 2**63 - 1,
+                          "account_identity_unavailable")
+        if not self.quotas.owns_recent_text_send(account, target, message_id, self.clock()):
+            raise Denied("edit_provenance_required")
+        target, peer_type = await self._resolve(target, return_type=True)
+        is_human = peer_type == "user" and await self.backend.is_human_user(target)
+        is_self = (peer_type == "user" and not is_human and target == account and
+                   any(g.selector == "saved_messages" for g in candidates) and
+                   await self.backend.is_saved_messages(target))
+        current = await self.backend.message(target, message_id)
+        if (not current or current.get("id") != message_id or not (current.get("out") or is_self) or
+                current.get("sender_id") != account or current.get("has_media") or current.get("is_forwarded")):
+            raise Denied("edit_message_not_eligible")
+        if current.get("text") != expected_text:
+            raise Denied("edit_text_changed")
+        grant = self.policy.authorize(target, text, SCOPES.get(), self.clock(), peer_type=peer_type,
+                                      is_human=is_human, is_self=is_self)
+        if text == expected_text:
+            return {"edited": False, "unchanged": True, "peer_id": target, "message_id": message_id}
+        self.quotas.reserve(grant, self.clock())
+        self._send_attempted = True
+        result = await self.backend.edit_text(target, message_id, text)
+        if type(result) is not int or result != message_id:
+            raise Denied("delivery_unknown")
+        return {"edited": True, "peer_id": target, "message_id": message_id}
 
     async def send_media(self, peer_id, items, reply_to=None, topic_id=None):
         target = validate_peer_id(peer_id)

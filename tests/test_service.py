@@ -250,6 +250,76 @@ class WriteTests(unittest.IsolatedAsyncioTestCase):
         self.fake.send.assert_not_awaited()
 
 
+class EditTests(unittest.IsolatedAsyncioTestCase):
+    setUp = WriteTests.setUp
+    tearDown = WriteTests.tearDown
+    async def edit(self, **overrides):
+        args = dict(peer_id=42, message_id=99, expected_text="before", text="after")
+        return await self.s.invoke("edit_message", **(args | overrides))
+
+    def allow_edits(self):
+        self.s.message_edits_enabled = True
+        self.fake.account_user_id = AsyncMock(return_value=7)
+        self.fake.edit_text = AsyncMock(return_value=99)
+        self.fake.items = [dict(id=99, text="before", sender_id=7, out=True, has_media=False)]
+
+    async def test_only_text_sent_by_this_mcp_can_be_changed(self):
+        self.allow_edits()
+        self.assertEqual((await self.edit())["error"], "edit_provenance_required")
+        self.assertTrue((await self.s.invoke("send_message", peer_id=42, text="before"))["sent"])
+        self.now += 61
+        self.assertEqual(await self.edit(), {"edited":True, "peer_id":42, "message_id":99})
+        self.fake.edit_text.assert_awaited_once_with(42, 99, "after")
+
+    async def test_refuses_changed_text_missing_scope_wrong_account_or_media(self):
+        self.allow_edits()
+        self.q.remember_text_send(7, 42, 99, self.now)
+        self.assertEqual((await self.edit(expected_text="stale"))["error"], "edit_text_changed")
+        self.fake.account_user_id.return_value = 8
+        self.assertEqual((await self.edit())["error"], "edit_provenance_required")
+        self.fake.account_user_id.return_value = 7
+        for change in ({"has_media":True}, {"sender_id":8}, {"out":False}, {"is_forwarded":True}):
+            prior = self.fake.items[0]
+            self.fake.items[0] = prior | change
+            self.assertEqual((await self.edit())["error"], "edit_message_not_eligible")
+            self.fake.items[0] = prior
+        SCOPES.set(frozenset({"telegram:read"}))
+        self.assertEqual((await self.edit())["error"], "send_scope_required")
+        self.fake.edit_text.assert_not_awaited()
+
+    async def test_uncertain_edit_does_not_retry(self):
+        self.allow_edits()
+        self.q.remember_text_send(7, 42, 99, self.now)
+        self.fake.edit_text.side_effect = TimeoutError
+        self.assertEqual((await self.edit())["error"], "delivery_unknown")
+        self.fake.edit_text.assert_awaited_once()
+
+    async def test_saved_messages_sender_can_be_verified_even_without_out_flag(self):
+        self.allow_edits()
+        self.fake.account_user_id.return_value = 42
+        self.fake.human_user = False
+        self.fake.is_saved_messages = AsyncMock(return_value=True)
+        self.s.policy = SecurityTests.v2(rules=[{
+            "id": "saved", "operation": "send_message", "selector": "saved_messages",
+            "peer_ids": [42], "expires_at": None, "max_chars": 100, "per_minute": 1, "per_day": 2}])
+        self.q.remember_text_send(42, 42, 99, self.now)
+        self.fake.items[0].update(sender_id=42, out=False)
+        self.assertTrue((await self.edit())["edited"])
+        self.fake.edit_text.assert_awaited_once()
+
+    async def test_provenance_survives_restart_and_expires(self):
+        self.allow_edits()
+        self.q.remember_text_send(7, 42, 99, self.now)
+        self.q.close()
+        self.q = self.s.quotas = Quotas(self.path)
+        self.assertTrue(self.q.owns_recent_text_send(7, 42, 99, self.now))
+        self.assertFalse(self.q.owns_recent_text_send(7, 43, 99, self.now))
+        self.now += Quotas.EDIT_WINDOW_SECONDS
+        self.s.policy = Policy([Grant(42, None, 20, 1, 2)])
+        self.assertEqual((await self.edit())["error"], "edit_provenance_required")
+        self.fake.edit_text.assert_not_awaited()
+
+
 class SecurityTests(unittest.TestCase):
     def test_policy_fail_closed(self):
         with tempfile.TemporaryDirectory() as d:
