@@ -348,6 +348,15 @@ class TelethonBackend:
                 not getattr(entity, "min", False) and
                 not getattr(entity, "deleted", False))
 
+    async def is_saved_messages(self, target):
+        """Trust Telegram's resolved self flag, never the chat title or caller."""
+        from telethon import types
+        entity = self.peers.get(target)
+        if (not isinstance(entity, types.User) or entity.id != target or
+                not entity.is_self or entity.bot or entity.min or entity.deleted):
+            return False
+        return isinstance(await self.client.get_input_entity(entity), types.InputPeerSelf)
+
     async def verify_first_inbound(self, target, message_id):
         """Bind first-contact eligibility to a real inbound message and current oldest history.
 

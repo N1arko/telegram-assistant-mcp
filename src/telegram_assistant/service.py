@@ -1077,11 +1077,15 @@ class Service:
         send_reply_to = await self._topic_address(target, peer_type, topic_id, reply_to)
         needs_human = peer_type == "user" or any(
             g.selector in {"all_human_dms", "first_contact"} for g in candidates)
-        is_human = False
+        is_human = is_self = False
         if needs_human:
             check_human = getattr(self.backend, "is_human_user", None)
             is_human = bool(check_human and await check_human(target))
-            if not is_human:
+            if (not is_human and peer_type == "user" and first_contact_message_id is None
+                    and any(g.selector == "saved_messages" for g in candidates)):
+                check_self = getattr(self.backend, "is_saved_messages", None)
+                is_self = bool(check_self and await check_self(target))
+            if not (is_human or is_self):
                 raise Denied("peer_not_human")
         first_contact_verified = False
         if first_rules and first_contact_message_id is not None:
@@ -1099,7 +1103,7 @@ class Service:
         # Recheck expiry after async resolution and reserve transactionally.
         grant = self.policy.authorize(target, text, SCOPES.get(), self.clock(),
                                       peer_type=peer_type, is_human=is_human,
-                                      first_contact_verified=first_contact_verified)
+                                      first_contact_verified=first_contact_verified, is_self=is_self)
         try:
             self.quotas.reserve(grant, self.clock(),
                                 first_contact_message_id=first_contact_message_id if grant.first_contact else None)

@@ -497,6 +497,27 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.fake.send_media_files.assert_not_awaited()
         self.assertEqual(self.jwks_calls,1)  # Public-key cache; signatures/claims checked each request.
 
+    async def test_send_saved_messages_through_mcp_with_owner_write_scope(self):
+        from telegram_assistant.security import Policy, Quotas, RecipientRule
+        with tempfile.TemporaryDirectory() as directory:
+            quotas = Quotas(Path(directory) / "quotas.sqlite")
+            self.addCleanup(quotas.close)
+            self.service.quotas = quotas
+            self.service.policy = Policy(rules=[RecipientRule(
+                "saved", "saved_messages", (42,), None, 100, 1, 2)])
+            self.fake.human_user = False
+            self.fake.is_saved_messages = AsyncMock(return_value=True)
+            args = {"name":"send_message", "arguments":{"peer_id":42, "text":"synthetic note"}}
+            for token, expected in [
+                ("fake-read", {"error":"send_scope_required"}),
+                ("fake-write", {"sent":True, "peer_id":42, "message_id":99}),
+            ]:
+                response = await self.rpc("tools/call", args, token=token)
+                self.assertEqual(response.status_code, 200)
+                payload = json.loads(response.json()["result"]["content"][0]["text"])
+                self.assertEqual(payload, expected)
+            self.fake.send.assert_awaited_once_with(42, "synthetic note", None)
+
     async def test_send_media_tool_uses_inline_base64_and_existing_write_scope(self):
         import base64, tempfile
         from pathlib import Path

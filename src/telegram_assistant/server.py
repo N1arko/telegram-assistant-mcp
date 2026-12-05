@@ -339,9 +339,10 @@ def build_mcp(service, config, verifier, *, read_only=False):
                            first_contact_message_id: StrictID | None = None,
                            topic_id: StrictID | None = None) -> CallToolResult:
         """Plain-text send. Requires user semantic permission, write scope and separate operator grant; default denied.
-        Policy may select an exact peer, human direct chats, or groups. First-contact eligibility must reference the
-        exact incoming first message as both reply_to and first_contact_message_id; the server verifies currently
-        available history. This is not an automation trigger or content permission. No permission-management tool.
+        Policy may select an exact peer, human direct chats, or groups. Saved Messages requires
+        an explicit saved_messages operator rule targeting the connected account.
+        First-contact eligibility must reference the exact incoming first message as both reply_to
+        and first_contact_message_id; the server verifies currently available history. This is not an automation trigger or content permission. No permission-management tool.
         Forum groups require an explicit verified topic_id. Topic 1 means General; other topic IDs
         send to that topic root. A nested reply inside a topic is currently refused safely.
         Never retry unknown delivery automatically. Error codes distinguish missing scope, recipient

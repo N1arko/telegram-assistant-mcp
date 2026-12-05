@@ -137,12 +137,14 @@ def update_policy(path: Path, action: str, *, selector=None, peer_ids=(), expire
             data["grants"].append({"peer_id": ids[0], "operation": "send_message", "expires_at": expiry,
                                    "max_chars": max_chars, "per_minute": per_minute, "per_day": per_day})
         elif action == "grant_rule":
-            if selector not in {"all_human_dms", "group_ids", "all_groups", "first_contact"}:
+            if selector not in {"all_human_dms", "group_ids", "all_groups", "first_contact", "saved_messages"}:
                 raise Denied("invalid_selector")
-            if (selector == "group_ids") != bool(ids):
+            if (selector in {"group_ids", "saved_messages"}) != bool(ids):
                 raise Denied("invalid_selector_peers")
             if selector == "group_ids" and any(value >= 0 for value in ids):
                 raise Denied("invalid_group_id")
+            if selector == "saved_messages" and (len(ids) != 1 or ids[0] <= 0):
+                raise Denied("invalid_selector_peers")
             rule_id = rule_id or secrets.token_urlsafe(12)
             data["rules"].append({"id": rule_id, "operation": "send_message", "selector": selector,
                                   "peer_ids": list(ids), "expires_at": expiry,
@@ -203,7 +205,7 @@ def main(argv=None):
             command.add_argument("--per-day", type=int, default=20)
     rules = sub.add_parser("grant-rule")
     rules.add_argument("--selector", required=True,
-                       choices=("all_human_dms", "group_ids", "all_groups", "first_contact"))
+                       choices=("all_human_dms", "group_ids", "all_groups", "first_contact", "saved_messages"))
     rules.add_argument("--peer-id", action="append", type=int, default=[])
     rules.add_argument("--expires-at", type=int)
     rules.add_argument("--max-chars", type=int, default=4096)

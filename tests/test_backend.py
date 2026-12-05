@@ -163,6 +163,15 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.backend.verify_first_inbound(44,8))
 
     async def test_own_account_is_not_classified_as_human(self):
+        from telethon import types
         own=User(id=45,first_name="Synthetic self",bot=False,is_self=True)
         self.backend._remember(own)
         self.assertFalse(await self.backend.is_human_user(45))
+        self.client.get_input_entity.return_value = types.InputPeerSelf()
+        self.assertTrue(await self.backend.is_saved_messages(45))
+        self.backend.peers[46] = own
+        self.assertFalse(await self.backend.is_saved_messages(46))
+        self.backend.peers[47] = User(id=47, first_name="Saved Messages")
+        self.assertFalse(await self.backend.is_saved_messages(47))
+        self.client.get_input_entity.return_value = types.InputPeerUser(45, 123)
+        self.assertFalse(await self.backend.is_saved_messages(45))

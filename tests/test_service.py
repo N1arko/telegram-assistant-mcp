@@ -457,6 +457,49 @@ class ExtraWriteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(peer,self.fake.human_check_calls)
                 self.fake.send.assert_not_awaited()
 
+    def saved_policy(self, **kwargs):
+        return SecurityTests.v2(rules=[{
+            "id":"saved", "operation":"send_message", "selector":"saved_messages",
+            "peer_ids":[42], "expires_at":200000, "max_chars":20, "per_minute":1, "per_day":2,
+        }], **kwargs)
+
+    async def test_saved_messages_text_requires_explicit_grant_and_charges_quota(self):
+        self.fake.human_user = False
+        self.fake.is_saved_messages = AsyncMock(return_value=True)
+        denied = await self.s.invoke("send_message", peer_id=42, text="note")
+        self.assertEqual(denied["error"], "peer_not_human")
+        self.fake.is_saved_messages.assert_not_awaited()
+        self.s.policy = self.saved_policy()
+        result = await self.s.invoke("send_message", peer_id=42, text="note", reply_to=10)
+        self.assertEqual(result, {"sent":True, "peer_id":42, "message_id":99})
+        self.fake.send.assert_awaited_once_with(42, "note", 10)
+        denied = await self.s.invoke("send_message", peer_id=42, text="second")
+        self.assertEqual(denied["error"], "send_quota_exceeded")
+        self.assertEqual(self.fake.send.await_count, 1)
+
+    async def test_saved_messages_cannot_authorize_other_users_bots_or_denied_self(self):
+        self.s.policy = self.saved_policy()
+        self.fake.is_saved_messages = AsyncMock(return_value=False)
+        async def check(**args):
+            return (await self.s.invoke("send_message", **(dict(peer_id=42, text="note") | args)))["error"]
+        self.assertEqual(await check(peer_id=43), "recipient_grant_required")
+        self.assertEqual(await check(), "recipient_not_eligible")
+        self.fake.human_user = False
+        self.assertEqual(await check(), "peer_not_human")
+        self.fake.is_saved_messages.return_value = True
+        self.s.policy = self.saved_policy(denies=[{"peer_id":42, "expires_at":None}])
+        self.assertEqual(await check(), "send_policy_denied")
+        self.s.policy = self.saved_policy()
+        SCOPES.set(frozenset({"telegram:read"}))
+        self.assertEqual(await check(), "send_scope_required")
+        self.fake.send.assert_not_awaited()
+
+    async def test_saved_messages_rule_does_not_grant_media(self):
+        with self.assertRaises(Denied) as e:
+            self.saved_policy().precheck_media(42, [None], frozenset({"telegram:send"}), self.now)
+        self.assertEqual(e.exception.code, "recipient_not_eligible")
+        self.fake.send_media_files.assert_not_awaited()
+
     async def test_exact_group_grant_stays_limited_to_its_peer(self):
         self.s.policy=SecurityTests.v2(grants=[{"peer_id":-99,"operation":"send_message",
             "expires_at":None,"max_chars":100,"per_minute":1,"per_day":20}])

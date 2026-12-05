@@ -86,6 +86,8 @@ class RecipientRule:
             return target > 0
         if self.selector in {"all_groups", "group_ids"}:
             return target < 0 if self.selector == "all_groups" else target in self.peer_ids
+        if self.selector == "saved_messages":
+            return target in self.peer_ids
         if self.selector == "first_contact":
             return target > 0
         return False
@@ -155,18 +157,19 @@ class Policy:
             raise Denied("invalid_policy")
         parsed_rules = []
         rule_fields = {"id", "operation", "selector", "peer_ids", "expires_at", "max_chars", "per_minute", "per_day"}
-        selectors = {"all_human_dms", "group_ids", "all_groups", "first_contact"}
+        selectors = {"all_human_dms", "group_ids", "all_groups", "first_contact", "saved_messages"}
         for item in rules:
             if not isinstance(item, dict) or set(item) != rule_fields or item["operation"] != "send_message":
                 raise Denied("invalid_policy")
             selector, ids = item["selector"], item["peer_ids"]
             if selector not in selectors or not isinstance(item["id"], str) or not 1 <= len(item["id"]) <= 64:
                 raise Denied("invalid_policy")
-            if not isinstance(ids, list) or (selector == "group_ids") != bool(ids):
+            if not isinstance(ids, list) or (selector in {"group_ids", "saved_messages"}) != bool(ids):
                 raise Denied("invalid_policy")
             ids = tuple(peer_id(x) for x in ids)
             if (len(ids) > 1000 or len(ids) != len(set(ids)) or
-                    (selector == "group_ids" and any(x >= 0 for x in ids))):
+                    (selector == "group_ids" and any(x >= 0 for x in ids)) or
+                    (selector == "saved_messages" and (len(ids) != 1 or ids[0] <= 0))):
                 raise Denied("invalid_policy")
             parsed_rules.append(RecipientRule(item["id"], selector, ids, cls._expiry(item["expires_at"]),
                                               integer(item["max_chars"], 1, 4096),
@@ -246,7 +249,8 @@ class Policy:
     def precheck_media(self, target, captions, scopes, now):
         if "telegram:send" not in scopes:
             raise Denied("send_scope_required")
-        candidates = tuple(g for g in self.candidates(target, now) if not g.first_contact)
+        candidates = tuple(g for g in self.candidates(target, now)
+                           if not g.first_contact and g.selector != "saved_messages")
         if not candidates:
             raise Denied("recipient_not_eligible")
         if not isinstance(captions, (list, tuple)):
@@ -294,11 +298,14 @@ class Policy:
                      global_per_minute=self.global_per_minute, global_per_day=self.global_per_day)
 
     def authorize(self, target: int, text: str, scopes: frozenset[str], now: float, *,
-                  peer_type=None, is_human=False, first_contact_verified=False) -> Grant:
+                  peer_type=None, is_human=False, first_contact_verified=False,
+                  is_self=False) -> Grant:
         candidates = self.precheck(target, text, scopes, now)
         matched = []
         for grant in candidates:
-            if grant.selector == "peer" and (
+            if grant.selector == "saved_messages" and peer_type == "user" and is_self and not is_human:
+                matched.append(grant)
+            elif grant.selector == "peer" and (
                     peer_type == "group" or (peer_type == "user" and is_human)):
                 matched.append(grant)
             elif grant.selector == "all_human_dms" and peer_type == "user" and is_human:

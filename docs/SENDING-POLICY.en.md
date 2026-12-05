@@ -36,15 +36,18 @@ Version 2 policies support these selectors:
 - `group_ids`: only the listed group IDs;
 - `all_groups`: every eligible group, an intentionally broad rule;
 - `first_contact`: eligibility to reply to a specific verified first inbound
-  message from a human user.
+  message from a human user;
+- `saved_messages`: plain text only, to exactly one configured positive peer ID.
+  The resolved peer must be the signed-in Telegram account itself.
 
-Broadcast channels, bots, and self are not eligible. An active exact-peer
-denial always overrides grants and selectors. With no active matching grant,
+Broadcast channels and bots are not eligible. Saved Messages is never included
+in another selector. An active exact-peer denial always overrides grants and
+selectors. With no active matching grant,
 sending is denied.
 
-The same existing `send_message` grants also authorize `send_media`; no separate
-grant format or OAuth scope is introduced. First-contact-only grants cannot send
-media. `send_media` accepts one attachment or a 2–10 item photo/video album. It
+Other eligible `send_message` grants also authorize `send_media`; the OAuth
+scope is unchanged. First-contact and Saved Messages rules cannot send media.
+`send_media` accepts one attachment or a 2–10 item photo/video album. It
 checks each caption against the same `max_chars` grant and charges one rate/daily
 quota unit for every resulting Telegram message. Failed sends still consume the
 reserved quota. An uncertain result must be checked manually and never retried.
@@ -85,8 +88,9 @@ telegram-assistant-policy --policy /secure/private/policy.json revoke-peer \
 ```
 
 To grant a selector, use `grant-rule --selector` with one of the selector names
-above. Repeat `--peer-id` for each member of a `group_ids` rule. An
-`all_groups` rule covers every eligible group. Review that scope carefully
+above. Repeat `--peer-id` for each member of a `group_ids` rule. A
+`saved_messages` rule requires exactly one `--peer-id` matching the signed-in account.
+An `all_groups` rule covers every eligible group. Review that scope carefully
 before creating it. Use `revoke-rule --rule-id` to remove a rule. `allow-peer`
 removes an exact-peer denial; it does not create a grant. Use
 `set-global-quotas --per-minute N --per-day N` to change the global ceiling.
