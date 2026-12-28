@@ -39,6 +39,24 @@ class OriginalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bytes(result), data)
         self.assertEqual(digest, hashlib.sha256(data).hexdigest())
         self.assertTrue(all(not p.exists() for p in backend.paths))
+    async def test_new_service_legacy_chunks_fetch_once_and_revalidate_version(self):
+        data=b'x' * (64 * 1024)
+        backend=Backend(data)
+        backend.original_attachment_info=AsyncMock(return_value={
+            'peer_id':42,'message_id':9,'attachment_version':'a'*64,'size_bytes':len(data)})
+        service=Service(backend)
+        a=await service.invoke('download_attachment',peer_id=42,message_id=9)
+        b=await service.invoke('download_attachment',peer_id=42,message_id=9,
+                               offset=a['next_offset'],expected_sha256=a['sha256'])
+        self.assertEqual(len(backend.paths),1)
+        self.assertEqual(b['offset'],24*1024)
+        backend.original_attachment_info.return_value['attachment_version']='b'*64
+        c=await service.invoke('download_attachment',peer_id=42,message_id=9,
+                               offset=b['next_offset'],expected_sha256=b['sha256'])
+        self.assertEqual(c,{'error':'attachment_changed'})
+        self.assertEqual(len(backend.paths),1)
+        self.assertEqual(len(service.legacy_attachments),0)
+
     async def test_scope_and_membership_fail_closed(self):
         backend = Backend(b'data'); service = Service(backend)
         SCOPES.set(frozenset())

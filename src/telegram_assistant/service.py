@@ -142,6 +142,9 @@ class Service:
         self.public_channel_cursors = OrderedDict()
         self._send_attempted = False
         self.document_uploads = {}
+        # Bounded, private compatibility cache: old clients no longer refetch a
+        # complete 8 MiB file per 24 KiB slice. Every hit rechecks current media.
+        self.legacy_attachments = OrderedDict()
 
     async def invoke(self, operation, *args, **kwargs):
         # Tool annotations are hints, not authorization.
@@ -239,43 +242,76 @@ class Service:
                 "recipient_grant_required": True}
 
     async def download_attachment(self, peer_id, message_id, offset=0, expected_sha256=None):
-        """Return bounded original bytes only through the authenticated MCP response."""
+        """Legacy full-SHA transfer with a revalidated, ephemeral in-memory cache."""
         integer(message_id, 1, 2**31 - 1)
         integer(offset, 0, 8 * 1024 * 1024)
-        if expected_sha256 is not None and (
-                type(expected_sha256) is not str or
-                re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None):
-            raise Denied("invalid_argument")
+        sha256_hex(expected_sha256)
         if offset and expected_sha256 is None:
             raise Denied("attachment_hash_required")
         target = await self._resolve(peer_id, allow_broadcast=True)
-        with temporary_media_dir() as directory:
-            source = Path(directory) / "attachment"
-            metadata = await self.backend.fetch_media_file(
-                target, message_id, kind="original", destination=source,
-                max_bytes=8 * 1024 * 1024)
-            size = source.stat().st_size
-            if not 0 < size <= 8 * 1024 * 1024:
-                raise Denied("attachment_too_large")
-            with source.open("rb") as file:
-                digest = hashlib.file_digest(file, "sha256").hexdigest()
-                if expected_sha256 is not None and digest != expected_sha256:
+        key = (target, message_id)
+        info = getattr(self.backend, "original_attachment_info", None)
+        now = self.clock()
+        for cache_key, entry in list(self.legacy_attachments.items()):
+            if entry[0] <= now:
+                del self.legacy_attachments[cache_key]
+        cached = self.legacy_attachments.get(key) if expected_sha256 is not None and info is not None else None
+        metadata = None
+        if cached is not None:
+            _, version, digest, original, kind = cached
+            metadata = await info(target, message_id)
+            if (metadata.get("peer_id") != target or metadata.get("message_id") != message_id or
+                    metadata.get("attachment_version") != version or metadata.get("size_bytes") != len(original) or
+                    not secrets.compare_digest(expected_sha256, digest)):
+                self.legacy_attachments.pop(key, None)
+                raise Denied("attachment_changed")
+            self.legacy_attachments.move_to_end(key)
+        else:
+            before = await info(target, message_id) if info is not None else None
+            if before is not None and (before.get("peer_id") != target or before.get("message_id") != message_id):
+                raise Denied("attachment_peer_mismatch")
+            with temporary_media_dir() as directory:
+                source = Path(directory) / "attachment"
+                details = await self.backend.fetch_media_file(
+                    target, message_id, kind="original", destination=source,
+                    max_bytes=8 * 1024 * 1024)
+                size = source.stat().st_size
+                if not 0 < size <= 8 * 1024 * 1024:
+                    raise Denied("attachment_too_large")
+                with source.open("rb") as file:
+                    original = file.read(8 * 1024 * 1024 + 1)
+                if len(original) != size:
+                    raise Denied("media_size_mismatch")
+            digest = hashlib.sha256(original).hexdigest()
+            kind = details.get("kind")
+            if expected_sha256 is not None and not secrets.compare_digest(expected_sha256, digest):
+                raise Denied("attachment_changed")
+            if before is not None:
+                metadata = await info(target, message_id)
+                if (metadata.get("peer_id") != target or metadata.get("message_id") != message_id or
+                        before.get("attachment_version") != metadata.get("attachment_version") or
+                        metadata.get("size_bytes") != size):
                     raise Denied("attachment_changed")
-                if offset >= size:
-                    raise Denied("invalid_attachment_offset")
-                file.seek(offset)
-                data = file.read(24 * 1024)
-            end = offset + len(data)
-            # Never use a Telegram-provided filename as a path or trust its MIME.
-            return {"peer_id": target, "message_id": message_id,
-                    "filename": f"attachment-{message_id}.bin",
-                    "mime_type": "application/octet-stream",
-                    "kind": metadata.get("kind"), "size_bytes": size,
-                    "sha256": digest, "offset": offset, "chunk_bytes": len(data),
-                    "data_base64": base64.b64encode(data).decode("ascii"),
-                    "next_offset": end if end < size else None,
-                    "complete": end == size,
-                    "untrusted_content": True}
+                version = sha256_hex(metadata.get("attachment_version"), required=True)
+                self.legacy_attachments.pop(key, None)
+                # Hard byte cap 16 MiB, no persistent file, no cross-peer reuse.
+                while self.legacy_attachments and (sum(len(x[3]) for x in self.legacy_attachments.values()) + size > 16 * 1024 * 1024 or len(self.legacy_attachments) >= 8):
+                    self.legacy_attachments.popitem(last=False)
+                self.legacy_attachments[key] = (self.clock()+300, version, digest, original, kind)
+        size = len(original)
+        if offset >= size:
+            raise Denied("invalid_attachment_offset")
+        data = original[offset:offset+24*1024]
+        end = offset + len(data)
+        if end == size:
+            self.legacy_attachments.pop(key, None)
+        return {"peer_id": target, "message_id": message_id,
+                "filename": f"attachment-{message_id}.bin",
+                "mime_type": "application/octet-stream", "kind": kind, "size_bytes": size,
+                "sha256": digest, "offset": offset, "chunk_bytes": len(data),
+                "data_base64": base64.b64encode(data).decode("ascii"),
+                "next_offset": end if end < size else None, "complete": end == size,
+                "untrusted_content": True}
 
     async def get_attachment_info(self, peer_id, message_id):
         integer(message_id, 1, 2**31 - 1)
