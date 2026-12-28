@@ -36,10 +36,11 @@ MAX_AUDIO_SECONDS = 300
 # independent five-minute limit, native get_audio retains its 2 MiB limit.
 MAX_TRANSCRIPTION_AUDIO_SECONDS = 3600
 TRANSCRIPTION_WINDOW_SECONDS = 600
+TRANSCRIPTION_FINAL_TAIL_SECONDS = 1
 TRANSCRIPTION_SEGMENT_SECONDS = 200
 TRANSCRIPTION_PCM_RATE = 16000
 TRANSCRIPTION_CONCURRENCY = 3
-MAX_TRANSCRIPTION_PARTS = 4  # Three nominal parts plus possible codec padding.
+MAX_TRANSCRIPTION_PARTS = 4  # Three nominal parts, or four with a final short tail.
 TRANSCRIPTION_TIMEOUT_SECONDS = 120
 MAX_AUDIO_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_DOCUMENT_INPUT_BYTES = 8 * 1024 * 1024
@@ -871,11 +872,16 @@ async def prepare_transcription_segments(path: Path, workdir: Path, *, max_secon
         return [(upload, filename, mime)], verified_duration, verified_duration
 
     end = min(duration, audio_offset_seconds + TRANSCRIPTION_WINDOW_SECONDS)
+    # Ogg/Opus duration includes padding; a nominal ten-minute recording can
+    # report 600.0065 seconds. Decode tiny final tails with this window rather
+    # than yielding a cursor to an empty (or untranscribably short) recording.
+    if duration - end <= TRANSCRIPTION_FINAL_TAIL_SECONDS:
+        end = duration
     window = end - audio_offset_seconds
     pcm = workdir / "transcription-window.pcm"
     # The input is already signature/codec/duration-checked. Seek accurately by
     # decoding the input; cap duration, output size, threads, protocols and time.
-    # At most ~19.2 MB PCM plus ~19.2 MB of WAV parts and the <=20 MiB input
+    # At most ~19.3 MB PCM plus ~19.3 MB of WAV parts and the <=20 MiB input
     # fit within the example container's 64 MiB temporary filesystem.
     expected_bytes = math.ceil(window * TRANSCRIPTION_PCM_RATE) * 2
     await _run_bounded([
@@ -890,14 +896,19 @@ async def prepare_transcription_segments(path: Path, workdir: Path, *, max_secon
     # a substantial missing tail or an overlarge decode. The exact decoded
     # sample count, not nominal times, drives all local segment boundaries.
     if (total <= 0 or total % 2 or
-            abs(total - expected_bytes) > min(expected_bytes // 10, 16000)):
+            abs(total - expected_bytes) > max(640, min(expected_bytes // 10, 16000))):
         raise Denied("audio_duration_mismatch")
     parts = []
     max_frames = TRANSCRIPTION_SEGMENT_SECONDS * TRANSCRIPTION_PCM_RATE
     remaining = total // 2
+    remaining_parts = math.ceil(remaining / max_frames)
+    if not 1 <= remaining_parts <= MAX_TRANSCRIPTION_PARTS:
+        raise Denied("audio_duration_mismatch")
     with pcm.open("rb") as source:
         while remaining:
-            frames = min(remaining, max_frames)
+            # Balanced chunks avoid uploading a tiny remainder when the
+            # recording happens to be slightly longer than an exact multiple.
+            frames = math.ceil(remaining / remaining_parts)
             payload = source.read(frames * 2)
             if len(payload) != frames * 2:
                 raise Denied("invalid_media")
@@ -909,11 +920,10 @@ async def prepare_transcription_segments(path: Path, workdir: Path, *, max_secon
                 dest.writeframes(payload)
             parts.append((output, output.name, "audio/wav"))
             remaining -= frames
+            remaining_parts -= 1
         if source.read(1):
             raise Denied("invalid_media")
     pcm.unlink()
-    if len(parts) > MAX_TRANSCRIPTION_PARTS:
-        raise Denied("audio_duration_mismatch")
     return parts, duration, end
 
 

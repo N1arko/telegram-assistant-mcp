@@ -598,8 +598,8 @@ class MediaServiceBudgetTests(unittest.IsolatedAsyncioTestCase):
                           transcriber=NS(transcribe=provider))
         result = await service.invoke("transcribe_audio", peer_id=42, message_id=1)
         self.assertEqual(result["parts"], 3)
-        self.assertEqual(frames[1], 200*16000)
-        self.assertEqual(frames[2], 200*16000)
+        self.assertTrue(all(0 < n <= 200*16000 for n in frames.values()))
+        self.assertLessEqual(max(frames.values()) - min(frames.values()), 1)
         self.assertAlmostEqual(sum(frames.values())/16000, 518.34, places=2)
         self.assertEqual(uploads, [3,2,1])
         self.assertIsNone(result["audio_next_offset_seconds"])
@@ -649,6 +649,26 @@ class MediaServiceBudgetTests(unittest.IsolatedAsyncioTestCase):
                                              text_offset=1, expected_audio_sha256=result["audio_sha256"]),
                          {"error": "transcription_cache_expired"})
         self.assertEqual(len(transcriber.calls), 4)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/FFprobe unavailable")
+    async def test_exact_ten_minute_ogg_does_not_return_empty_tail_cursor(self):
+        source = Path(self.tmp.name) / "source.ogg"
+        ffmpeg("-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "600",
+               "-c:a", "libopus", "-b:a", "16k", "-f", "ogg", str(source))
+        backend = MediaBackend(source.read_bytes(), {"declared_duration": 600, "declared_mime": "audio/ogg"})
+        transcriber = FakeTranscriber()
+        service = Service(backend, transcription=TranscriptionConfig("openai", "sk-unit-test-key-123456789"),
+                          transcriber=transcriber)
+        result = await service.invoke("transcribe_audio", peer_id=42, message_id=1)
+        self.assertTrue(result["complete"])
+        self.assertIsNone(result["audio_next_offset_seconds"])
+        self.assertEqual(result["parts"], 3)
+        frames = []
+        for _, _, _, data in transcriber.calls:
+            with wave.open(BytesIO(data), "rb") as wav:
+                frames.append(wav.getnframes())
+        self.assertEqual(sum(frames), 600*16000)
+        self.assertEqual(max(frames)-min(frames), 0)
 
     async def test_configurable_duration_still_blocks_overlimit_before_provider(self):
         backend = MediaBackend(b"fake audio", {"declared_duration": 518, "declared_mime": "audio/ogg"})
