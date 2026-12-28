@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.4 — 2026-12-28
+
+- Add bounded chat-title search and original attachment metadata/range transfer (up to 4 GiB, optional 1 MiB range; no full-file refetch or public URLs).
+- Add recipient-bound staged document uploads up to 256 MiB with full SHA-256 verification, temporary Telegram file parts, and a separate one-time send.
+- Add exact-message forwarding without client download/re-upload, subject to existing authorization and quota.
+- Reconcile deployed Saved Messages text, opt-in own-message edits, and full message text pagination without changing live grants or read-only mode.
+- Keep compatible legacy media tools, scopes, parser limits and sending safeguards.
+
 ## 0.1.3 — 2026-11-10
 
 ### Added

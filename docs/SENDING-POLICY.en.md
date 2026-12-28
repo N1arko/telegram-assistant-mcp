@@ -148,3 +148,7 @@ includes timeouts and unclassified failures after an attempt; check Telegram
 manually and never retry automatically. A historical `send_denied` means the
 old server stopped at a local policy or quota-store check before Telegram, but
 does not identify which branch.
+
+### Large files and forwarding
+
+See [file transfers](FILE-TRANSFERS.md). Staged document uploads and exact forwarding use the same media-recipient eligibility, send OAuth scope and quota, with a fresh recipient check before committing a message. Staging only stores temporary parts in Telegram, not a chat message. The existing text-only Saved Messages and first-contact rules are not expanded. A forward may reveal original attribution; never use it to circumvent content protection.

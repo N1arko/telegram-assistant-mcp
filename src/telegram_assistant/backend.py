@@ -680,6 +680,130 @@ class TelethonBackend:
             raise Denied("media_size_mismatch")
         return metadata
 
+    async def original_attachment_reference(self, target, message_id):
+        """Resolve the exact current media, without downloading it or exposing access_hash."""
+        import hashlib
+        import json
+        from telethon import types
+        from .transfers import MAX_ATTACHMENT_BYTES, safe_download_name
+        await self.activate()
+        message = await self.client.get_messages(self.peers[target], ids=message_id)
+        if message is None or getattr(message, "id", None) != message_id:
+            raise Denied("message_missing")
+        document = getattr(message, "document", None)
+        photo = getattr(message, "photo", None)
+        if document is not None:
+            media_id = getattr(document, "id", None)
+            size = getattr(document, "size", None)
+            attribute = next((a for a in getattr(document, "attributes", ())
+                              if isinstance(a, types.DocumentAttributeFilename)), None)
+            filename = safe_download_name(getattr(attribute, "file_name", None), f"attachment-{message_id}.bin")
+            declared = getattr(document, "mime_type", None)
+            kind, variant, location = "document", "", document
+        elif photo is not None and self.media_type(message) == "photo":
+            candidates = []
+            for item in getattr(photo, "sizes", ()) or ():
+                w, h = getattr(item, "w", None), getattr(item, "h", None)
+                progressive = getattr(item, "sizes", None)
+                length = progressive[-1] if isinstance(progressive, (list, tuple)) and progressive else getattr(item, "size", None)
+                variant = getattr(item, "type", None)
+                if (type(w) is int and type(h) is int and w > 0 and h > 0 and
+                        type(length) is int and length > 0 and type(variant) is str and variant):
+                    candidates.append((w*h, length, variant))
+            if not candidates:
+                raise Denied("unsupported_image_format")
+            _, size, variant = max(candidates)
+            media_id = getattr(photo, "id", None)
+            location = types.InputPhotoFileLocation(id=photo.id, access_hash=photo.access_hash,
+                        file_reference=photo.file_reference, thumb_size=variant)
+            filename, declared, kind = f"photo-{message_id}.jpg", "image/jpeg", "photo"
+        else:
+            raise Denied("media_type_unsupported")
+        if type(media_id) is not int or type(size) is not int or not 0 < size <= MAX_ATTACHMENT_BYTES:
+            raise Denied("attachment_too_large_or_unavailable")
+        # Document/photo IDs plus chosen size/variant identify immutable Telegram media;
+        # the digest is a version fingerprint, not a claimed digest of file contents.
+        version = hashlib.sha256(json.dumps([target, message_id, kind, media_id, size, variant],
+                                            separators=(",", ":")).encode()).hexdigest()
+        mime = declared if (isinstance(declared, str) and len(declared) <= 120 and
+                            all(32 <= ord(c) < 127 for c in declared)) else "application/octet-stream"
+        return {"peer_id": target, "message_id": message_id, "kind": kind,
+                "filename": filename, "declared_mime_type": mime, "size_bytes": size,
+                "attachment_version": version}, location
+
+    async def original_attachment_info(self, target, message_id):
+        metadata, _ = await self.original_attachment_reference(target, message_id)
+        return metadata
+
+    async def original_attachment_range(self, target, message_id, *, offset, length, expected_version):
+        from hmac import compare_digest
+        metadata, location = await self.original_attachment_reference(target, message_id)
+        if expected_version is not None and not compare_digest(expected_version, metadata["attachment_version"]):
+            raise Denied("attachment_changed")
+        size = metadata["size_bytes"]
+        if offset >= size:
+            raise Denied("invalid_attachment_offset")
+        wanted = min(length, size - offset)
+        # Telegram supports up to 512 KiB per request. The iterator fetches
+        # only this range, not the complete attachment, even for huge documents.
+        from math import ceil
+        chunk_size = min(512 * 1024, wanted)
+        request_size = 512 * 1024
+        data = bytearray()
+        stream = self.client.iter_download(location, offset=offset,
+                    request_size=request_size, chunk_size=chunk_size,
+                    limit=ceil(wanted / chunk_size), file_size=size)
+        try:
+            async for chunk in stream:
+                if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                    raise Denied("media_download_failed")
+                remaining = wanted - len(data)
+                if remaining <= 0:
+                    break
+                data.extend(chunk[:remaining])
+        finally:
+            close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+            if close is not None:
+                await close()
+        if len(data) != wanted:
+            raise Denied("media_size_mismatch")
+        return metadata, bytes(data)
+
+    async def stage_document_part(self, upload, part_index, data):
+        from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
+        await self.activate()
+        if upload.big:
+            request = SaveBigFilePartRequest(upload.telegram_file_id, part_index, upload.parts, data)
+        else:
+            request = SaveFilePartRequest(upload.telegram_file_id, part_index, data)
+        return await self.client(request)
+
+    async def send_staged_document(self, target, upload, reply_to):
+        from telethon import types
+        await self.activate()
+        file = (types.InputFileBig(upload.telegram_file_id, upload.parts, upload.filename)
+                if upload.big else types.InputFile(upload.telegram_file_id, upload.parts,
+                                                   upload.filename, upload.md5.hexdigest()))
+        result = await self.client.send_file(self.peers[target], file, caption=upload.caption or "",
+                    reply_to=reply_to, parse_mode=None, force_document=True,
+                    mime_type="application/octet-stream",
+                    attributes=[types.DocumentAttributeFilename(upload.filename)])
+        return getattr(result, "id", None)
+
+    async def forward_one(self, source, message_id, target, topic_root):
+        from telethon import functions
+        from telethon.helpers import generate_random_long
+        await self.activate()
+        request = functions.messages.ForwardMessagesRequest(
+            from_peer=self.peers[source], id=[message_id], random_id=[generate_random_long()],
+            to_peer=self.peers[target], top_msg_id=topic_root)
+        result = await self.client(request)
+        # Use the pinned client response mapping; do not guess from unrelated updates.
+        message = self.client._get_response_message(request, result, self.peers[target])
+        if isinstance(message, list) and len(message) == 1:
+            message = message[0]
+        return getattr(message, "id", None)
+
     async def around(self, target, message_id, radius):
         await self.activate()
         if radius == 0:

@@ -317,10 +317,13 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         response=await self.rpc("tools/list")
         self.assertEqual(response.status_code,200,response.text)
         names={t["name"] for t in response.json()["result"]["tools"]}
-        self.assertEqual(names,{"list_dialogs","get_history","search_messages","get_reply_context",
+        self.assertEqual(names,{"get_capabilities","list_dialogs","get_history","search_messages","get_reply_context",
                            "list_forum_topics","get_forum_topic",
                                "scan_updates","view_photo","get_audio","read_document","download_attachment",
-                               "transcribe_audio","send_message","send_media"})
+                               "transcribe_audio","send_message","send_media","find_dialogs",
+                               "get_attachment_info","read_attachment_range","forward_message",
+                               "begin_document_upload","append_document_upload","send_uploaded_document",
+                               "cancel_document_upload"})
         for name in ["set_policy","edit_message","delete_message","mark_as_read","download_media","transcribe_voice"]:
             result=await self.rpc("tools/call",{"name":name,"arguments":{}})
             self.assertTrue(result.json()["result"]["isError"])
@@ -518,6 +521,61 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 payload = json.loads(response.json()["result"]["content"][0]["text"])
                 self.assertEqual(payload, expected)
             self.fake.send.assert_awaited_once_with(42, "synthetic note", None)
+
+    async def test_capabilities_distinguishes_scope_without_telegram_calls(self):
+        for token, expected in [("fake-read",False),("fake-write",True)]:
+            response=await self.rpc('tools/call',{'name':'get_capabilities','arguments':{}},token=token)
+            state=json.loads(response.json()['result']['content'][0]['text'])
+            self.assertEqual(state['send_scope'],expected)
+            self.assertTrue(state['recipient_grant_required'])
+        self.fake.history.assert_not_awaited()
+
+    async def test_large_attachment_range_over_real_mcp_transport(self):
+        import base64, hashlib
+        from telegram_assistant.transfers import MAX_RANGE_BYTES, MAX_RANGE_RESPONSE_BYTES
+        data = b'x' * MAX_RANGE_BYTES
+        metadata = {'peer_id':42,'message_id':9,'size_bytes':32*1024**2,
+                    'attachment_version':'a'*64,'kind':'document','filename':'synthetic.bin'}
+        self.fake.original_attachment_range = AsyncMock(return_value=(metadata,data))
+        response = await self.rpc('tools/call',{'name':'read_attachment_range', 'arguments':{
+            'peer_id':42,'message_id':9,'offset':0,'length':MAX_RANGE_BYTES,
+            'expected_version':'a'*64}},token='fake-read')
+        self.assertEqual(response.status_code,200,response.text[:200])
+        self.assertGreater(len(response.content),MAX_BYTES)
+        self.assertLessEqual(len(response.content),MAX_RANGE_RESPONSE_BYTES)
+        body=json.loads(response.json()['result']['content'][0]['text'])
+        self.assertEqual(base64.b64decode(body['data_base64']),data)
+        self.assertEqual(body['chunk_sha256'],hashlib.sha256(data).hexdigest())
+        self.assertEqual(body['next_offset'],MAX_RANGE_BYTES)
+
+    async def test_staged_document_upload_over_real_mcp_transport(self):
+        import base64,hashlib
+        from telegram_assistant.security import Grant,Policy,Quotas
+        from telegram_assistant.transfers import UPLOAD_PART_BYTES
+        data=b'%PDF-1.7\n'+b'x'*(UPLOAD_PART_BYTES-9)
+        self.fake.stage_document_part=AsyncMock(return_value=True)
+        self.fake.send_staged_document=AsyncMock(return_value=101)
+        with tempfile.TemporaryDirectory() as directory:
+            quotas=Quotas(Path(directory)/'quotas.sqlite');self.service.quotas=quotas
+            self.service.policy=Policy([Grant(42,int(time.time())+300,100,1,2)])
+            async def call(name,args,token='fake-write'):
+                response=await self.rpc('tools/call',{'name':name,'arguments':args},token=token)
+                self.assertEqual(response.status_code,200,response.text[:200])
+                return json.loads(response.json()['result']['content'][0]['text'])
+            args={'peer_id':42,'filename':'file.pdf','size_bytes':len(data),
+                  'expected_sha256':hashlib.sha256(data).hexdigest(),'caption':'synthetic'}
+            self.assertEqual((await call('begin_document_upload',args,'fake-read'))['error'],'send_scope_required')
+            first=await call('begin_document_upload',args)
+            uid=first['upload_id']
+            part={'peer_id':42,'upload_id':uid,'offset':0,'data_base64':base64.b64encode(data).decode()}
+            self.assertGreater(len(json.dumps(part)),65536)
+            self.assertTrue((await call('append_document_upload',part))['complete'])
+            self.fake.send_staged_document.assert_not_awaited()
+            result=await call('send_uploaded_document',{'peer_id':42,'upload_id':uid})
+            self.assertEqual(result['message_id'],101)
+            self.fake.stage_document_part.assert_awaited_once()
+            self.fake.send_staged_document.assert_awaited_once()
+            quotas.close()
 
     async def test_send_media_tool_uses_inline_base64_and_existing_write_scope(self):
         import base64, tempfile

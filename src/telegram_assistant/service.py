@@ -17,6 +17,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import diagnostics
+from .transfers import (MAX_ATTACHMENT_BYTES, DEFAULT_RANGE_BYTES, MAX_RANGE_BYTES,
+                        MAX_RANGE_RESPONSE_BYTES, UPLOAD_PART_BYTES, MAX_ACTIVE_UPLOADS, MAX_DOCUMENT_UPLOAD_BYTES,
+                        DocumentUpload, decode_part, sha256_hex)
 from .security import Denied, Policy, Quotas, RateGate, integer, peer_id as validate_peer_id
 from .media import (AudioResult, ImageResult, MAX_AUDIO_INPUT_BYTES, MAX_INLINE_AUDIO_BYTES,
                     MAX_AUDIO_RESPONSE_BYTES, MAX_IMAGE_PREVIEW_BYTES, MAX_IMAGE_INPUT_BYTES,
@@ -33,13 +36,15 @@ EXACT_POST_TEXT_CHARS = 4000
 MESSAGE_TEXT_CHARS = 4096
 MEDIA_SEND_TIMEOUT_SECONDS = 120
 READ_OPERATIONS = frozenset({
-    "list_dialogs", "get_history", "search_messages", "get_reply_context",
+    "get_capabilities", "list_dialogs", "get_history", "search_messages", "get_reply_context",
     "list_forum_topics", "get_forum_topic", "scan_updates", "view_photo", "get_audio",
-    "download_attachment", "read_document", "transcribe_audio", "read_channel", "list_public_channels",
+    "download_attachment", "get_attachment_info", "read_attachment_range", "find_dialogs",
+    "read_document", "transcribe_audio", "read_channel", "list_public_channels",
 })
-WRITE_OPERATIONS = frozenset({"send_message", "send_media", "edit_message"})
+WRITE_OPERATIONS = frozenset({"send_message", "send_media", "edit_message",
+    "begin_document_upload", "append_document_upload", "send_uploaded_document", "cancel_document_upload", "forward_message"})
 SUPPORTED_OPERATIONS = READ_OPERATIONS | WRITE_OPERATIONS
-MEDIA_OPERATIONS = frozenset({"download_attachment", "view_photo", "get_audio", "read_document", "transcribe_audio"})
+MEDIA_OPERATIONS = frozenset({"download_attachment", "get_attachment_info", "read_attachment_range", "view_photo", "get_audio", "read_document", "transcribe_audio"})
 CHANNEL_USERNAME = re.compile(r"^[A-Za-z0-9_]{5,32}$", re.ASCII)
 
 
@@ -136,6 +141,7 @@ class Service:
         self.public_channel_snapshots = OrderedDict()
         self.public_channel_cursors = OrderedDict()
         self._send_attempted = False
+        self.document_uploads = {}
 
     async def invoke(self, operation, *args, **kwargs):
         # Tool annotations are hints, not authorization.
@@ -145,6 +151,8 @@ class Service:
             return {"error": "unknown_tool"}
         if operation in {"read_channel", "list_public_channels"} and not self.targeted_channel_reads_enabled:
             return {"error": "channel_reads_disabled"}
+        if operation == "get_capabilities":
+            return await self.get_capabilities(*args, **kwargs)
         async with self.lock:
             diagnostics.state.set({"stage": "operation"})
             self._send_attempted = False
@@ -166,7 +174,11 @@ class Service:
                             ((len(result.data) + 2) // 3) * 4 + 8192 > MAX_AUDIO_RESPONSE_BYTES):
                         raise Denied("audio_response_too_large")
                     return result
-                result = bounded(result)
+                if operation == "read_attachment_range":
+                    if wire_size(result) > MAX_RANGE_RESPONSE_BYTES:
+                        raise Denied("response_too_large")
+                else:
+                    result = bounded(result)
                 diagnostics.record(operation, self.backend, "success")
                 return result
             except Denied as exc:
@@ -196,6 +208,8 @@ class Service:
                     if name in {"ChatWriteForbiddenError", "ChatAdminRequiredError",
                                 "UserBannedInChannelError", "ChatSendPlainForbiddenError"}:
                         return {"error": "telegram_write_forbidden"}
+                    if operation == "forward_message" and name == "ChatForwardsRestrictedError":
+                        return {"error": "telegram_forward_forbidden"}
                     if operation == "edit_message":
                         if name in {"MessageEditTimeExpiredError", "MessageAuthorRequiredError"}:
                             return {"error": "telegram_edit_not_allowed"}
@@ -208,6 +222,21 @@ class Service:
                 return {"error": ("delivery_unknown" if self._send_attempted else "send_preflight_unavailable")
                         if operation in WRITE_OPERATIONS else
                         ("media_unavailable" if operation in MEDIA_OPERATIONS else "telegram_unavailable")}
+
+    async def get_capabilities(self, *, read_only=False):
+        """Report the current connection scope without contacts, secrets or grants."""
+        return {"read_scope": "telegram:read" in SCOPES.get(),
+                "send_scope": "telegram:send" in SCOPES.get(),
+                "write_tools_registered": not read_only,
+                "message_edits_enabled": self.message_edits_enabled and not read_only,
+                "targeted_channel_reads_enabled": self.targeted_channel_reads_enabled,
+                "legacy_attachment_max_bytes": 8*1024**2,
+                "attachment_range_max_bytes": MAX_ATTACHMENT_BYTES,
+                "range_chunk_max_bytes": MAX_RANGE_BYTES,
+                "document_upload_max_bytes": MAX_DOCUMENT_UPLOAD_BYTES,
+                "document_upload_part_bytes": UPLOAD_PART_BYTES,
+                "inline_media_max_bytes": MAX_OUTBOUND_MEDIA_BYTES,
+                "recipient_grant_required": True}
 
     async def download_attachment(self, peer_id, message_id, offset=0, expected_sha256=None):
         """Return bounded original bytes only through the authenticated MCP response."""
@@ -247,6 +276,42 @@ class Service:
                     "next_offset": end if end < size else None,
                     "complete": end == size,
                     "untrusted_content": True}
+
+    async def get_attachment_info(self, peer_id, message_id):
+        integer(message_id, 1, 2**31 - 1)
+        target = await self._resolve(peer_id, allow_broadcast=True)
+        result = await self.backend.original_attachment_info(target, message_id)
+        if result.get("peer_id") != target or result.get("message_id") != message_id:
+            raise Denied("attachment_peer_mismatch")
+        return {**result, "max_range_bytes": MAX_RANGE_BYTES,
+                "untrusted_content": True}
+
+    async def read_attachment_range(self, peer_id, message_id, offset=0,
+                                    length=DEFAULT_RANGE_BYTES, expected_version=None):
+        integer(message_id, 1, 2**31 - 1)
+        integer(offset, 0, MAX_ATTACHMENT_BYTES)
+        integer(length, 1, MAX_RANGE_BYTES)
+        sha256_hex(expected_version)
+        if offset and expected_version is None:
+            raise Denied("attachment_version_required")
+        target = await self._resolve(peer_id, allow_broadcast=True)
+        metadata, data = await self.backend.original_attachment_range(
+            target, message_id, offset=offset, length=length, expected_version=expected_version)
+        size = metadata.get("size_bytes")
+        if (metadata.get("peer_id") != target or metadata.get("message_id") != message_id or
+                type(size) is not int or not 0 < size <= MAX_ATTACHMENT_BYTES):
+            raise Denied("attachment_peer_mismatch")
+        version = sha256_hex(metadata.get("attachment_version"), required=True)
+        if expected_version is not None and not secrets.compare_digest(version, expected_version):
+            raise Denied("attachment_changed")
+        if type(data) is not bytes or offset >= size or len(data) != min(length, size-offset):
+            raise Denied("media_size_mismatch")
+        end = offset + len(data)
+        return {**metadata, "offset": offset, "chunk_bytes": len(data),
+                "chunk_sha256": hashlib.sha256(data).hexdigest(),
+                "data_base64": base64.b64encode(data).decode("ascii"),
+                "next_offset": end if end < size else None, "complete": end == size,
+                "untrusted_content": True}
 
     async def view_photo(self, peer_id, message_id):
         integer(message_id, 1, 2**31 - 1)
@@ -546,6 +611,17 @@ class Service:
                 checkpoint = get_checkpoint(listing["state"])
             payload["monitor_checkpoint"] = checkpoint
         return payload
+
+    async def find_dialogs(self, query, archived=None, limit=50, cursor=None):
+        """Filter one bounded existing-dialog page. Never resolves new peers."""
+        if type(query) is not str or not query.strip() or len(query) > 200:
+            raise Denied("invalid_query")
+        from unicodedata import normalize
+        needle = normalize("NFKC", query.strip()).casefold()
+        page = await self.list_dialogs(archived=archived, limit=limit, cursor=cursor)
+        page["dialogs"] = [row for row in page["dialogs"]
+                           if needle in normalize("NFKC", row["title"]).casefold()]
+        return page
 
     def _monitor_output(self, messages, delivery, state, pending_count):
         limited_dialogs = self.quotas.monitor_initial_window_limited_count()
@@ -1209,6 +1285,166 @@ class Service:
         if type(result) is not int or result != message_id:
             raise Denied("delivery_unknown")
         return {"edited": True, "peer_id": target, "message_id": message_id}
+
+    async def _authorized_media_recipient(self, peer_id, captions, reply_to, topic_id):
+        """Preserve the existing media policy and exact conversation/topic checks."""
+        target = validate_peer_id(peer_id)
+        if reply_to is not None:
+            integer(reply_to, 1, 2**31 - 1)
+        if topic_id is not None:
+            integer(topic_id, 1, 2**31 - 1)
+        candidates = self.policy.precheck_media(target, captions, SCOPES.get(), self.clock())
+        if self.quotas is None:
+            raise Denied("send_quota_unavailable")
+        target, peer_type = await self._resolve(target, return_type=True)
+        reply = await self._topic_address(target, peer_type, topic_id, reply_to)
+        human = False
+        if peer_type == "user" or any(g.selector == "all_human_dms" for g in candidates):
+            check = getattr(self.backend, "is_human_user", None)
+            human = bool(check and await check(target))
+            if not human:
+                raise Denied("peer_not_human")
+        grant = self.policy.authorize_media(target, captions, SCOPES.get(), self.clock(),
+                                             peer_type=peer_type, is_human=human)
+        if reply_to is not None and topic_id is None and await self.backend.message(target, reply_to) is None:
+            raise Denied("reply_target_missing")
+        return target, reply, grant
+
+    def _active_upload(self, upload_id, peer_id):
+        if "telegram:send" not in SCOPES.get():
+            raise Denied("send_scope_required")
+        target = validate_peer_id(peer_id)
+        now = self.clock()
+        for key, upload in list(self.document_uploads.items()):
+            if upload.expired(now):
+                del self.document_uploads[key]
+        if type(upload_id) is not str or len(upload_id) > 128:
+            raise Denied("invalid_upload_id")
+        upload = self.document_uploads.get(upload_id)
+        if upload is None or upload.peer_id != target:
+            raise Denied("upload_missing_or_expired")
+        self.policy.precheck_media(target, [upload.caption], SCOPES.get(), now)
+        return upload
+
+    async def begin_document_upload(self, peer_id, filename, size_bytes, expected_sha256,
+                                     caption=None, reply_to=None, topic_id=None):
+        # No bytes leave the client during this step. Bind target and content
+        # hash before accepting data; a transfer cannot later be redirected.
+        target = validate_peer_id(peer_id)
+        upload = DocumentUpload.new(target=target, filename=filename, size=size_bytes,
+                    expected_sha256=expected_sha256, caption=caption, reply_to=reply_to,
+                    topic_id=topic_id, now=self.clock())
+        self.policy.precheck_media(target, [caption], SCOPES.get(), self.clock())
+        for key, old in list(self.document_uploads.items()):
+            if old.expired(self.clock()):
+                del self.document_uploads[key]
+        if len(self.document_uploads) >= MAX_ACTIVE_UPLOADS:
+            raise Denied("upload_capacity_reached")
+        await self._authorized_media_recipient(target, [caption], reply_to, topic_id)
+        key = secrets.token_urlsafe(24)
+        self.document_uploads[key] = upload
+        return {"upload_id": key, "peer_id": target, "filename": upload.filename,
+                "size_bytes": upload.size, "part_bytes": UPLOAD_PART_BYTES,
+                "next_offset": 0, "sent": False}
+
+    async def append_document_upload(self, peer_id, upload_id, offset, data_base64):
+        upload = self._active_upload(upload_id, peer_id)
+        integer(offset, 0, upload.size)
+        if offset != upload.next_offset and offset != upload.last_offset:
+            raise Denied("invalid_upload_offset")
+        remaining = upload.size - offset
+        if remaining <= 0:
+            raise Denied("upload_already_complete")
+        data = decode_part(data_base64, min(UPLOAD_PART_BYTES, remaining))
+        digest = hashlib.sha256(data).hexdigest()
+        # An exact same previously acknowledged part is a read-back, not a
+        # second Telegram write. A different part at that offset is rejected.
+        if offset == upload.last_offset:
+            if digest != upload.last_sha256:
+                raise Denied("upload_part_changed")
+            return {"peer_id": upload.peer_id, "upload_id": upload_id,
+                    "next_offset": upload.next_offset, "complete": upload.next_offset == upload.size,
+                    "sent": False, "acknowledged": True}
+        try:
+            confirmed = await self.backend.stage_document_part(upload, offset // UPLOAD_PART_BYTES, data)
+            if confirmed is not True:
+                raise Denied("upload_part_unconfirmed")
+        except BaseException:
+            # No message is sent by the part RPC. Never auto-repeat an
+            # indeterminate part; invalidate the upload instead.
+            self.document_uploads.pop(upload_id, None)
+            raise
+        upload.sha256.update(data)
+        upload.md5.update(data)
+        upload.last_offset, upload.last_sha256 = offset, digest
+        upload.next_offset += len(data)
+        upload.touched = self.clock()
+        complete = upload.next_offset == upload.size
+        if complete and not secrets.compare_digest(upload.sha256.hexdigest(), upload.expected_sha256):
+            self.document_uploads.pop(upload_id, None)
+            raise Denied("upload_sha256_mismatch")
+        return {"peer_id": upload.peer_id, "upload_id": upload_id, "next_offset": upload.next_offset,
+                "complete": complete, "sent": False, "acknowledged": True}
+
+    async def send_uploaded_document(self, peer_id, upload_id):
+        upload = self._active_upload(upload_id, peer_id)
+        if upload.next_offset != upload.size:
+            raise Denied("upload_incomplete")
+        if not secrets.compare_digest(upload.sha256.hexdigest(), upload.expected_sha256):
+            self.document_uploads.pop(upload_id, None)
+            raise Denied("upload_sha256_mismatch")
+        target, reply, grant = await self._authorized_media_recipient(
+            peer_id, [upload.caption], upload.reply_to, upload.topic_id)
+        try:
+            self.quotas.reserve(grant, self.clock(), count=1)
+        except Denied:
+            raise
+        except Exception:
+            raise Denied("send_quota_unavailable") from None
+        # Mark permanently consumed before the message RPC. Unknown delivery
+        # can only be investigated through history, not re-committed.
+        self.document_uploads.pop(upload_id, None)
+        self._send_attempted = True
+        message_id = await self.backend.send_staged_document(target, upload, reply)
+        if type(message_id) is not int or message_id <= 0:
+            raise Denied("delivery_unknown")
+        result = {"sent": True, "peer_id": target, "message_id": message_id,
+                  "size_bytes": upload.size, "sha256": upload.expected_sha256}
+        if upload.topic_id is not None:
+            result["topic_id"] = upload.topic_id
+        return result
+
+    async def cancel_document_upload(self, peer_id, upload_id):
+        self._active_upload(upload_id, peer_id)
+        self.document_uploads.pop(upload_id, None)
+        return {"cancelled": True, "sent": False}
+
+    async def forward_message(self, source_peer_id, message_id, peer_id, topic_id=None):
+        integer(message_id, 1, 2**31 - 1)
+        # Check recipient before fetching source and never re-upload or copy
+        # protected content to circumvent Telegram's forward policy.
+        target, reply, grant = await self._authorized_media_recipient(peer_id, [None], None, topic_id)
+        source = await self._resolve(source_peer_id, allow_broadcast=True)
+        source_message = await self.backend.message(source, message_id)
+        if source_message is None or source_message.get("id") != message_id:
+            raise Denied("message_missing")
+        # Forwarded text is still content transmitted to the recipient.
+        self.policy.precheck_media(target, [source_message.get("text") or None], SCOPES.get(), self.clock())
+        try:
+            self.quotas.reserve(grant, self.clock(), count=1)
+        except Denied:
+            raise
+        except Exception:
+            raise Denied("send_quota_unavailable") from None
+        self._send_attempted = True
+        result = await self.backend.forward_one(source, message_id, target, reply)
+        if type(result) is not int or result <= 0:
+            raise Denied("delivery_unknown")
+        payload = {"peer_id": target, "message_id": result, "sent": True,
+                   "source_peer_id": source, "source_message_id": message_id}
+        if topic_id is not None:
+            payload["topic_id"] = topic_id
+        return payload
 
     async def send_media(self, peer_id, items, reply_to=None, topic_id=None):
         target = validate_peer_id(peer_id)

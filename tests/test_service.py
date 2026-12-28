@@ -177,7 +177,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.fake.items = [msg(i, text="😀" *5000) for i in range(100,0,-1)]
         seen = []
         cursor = None
-        for _ in range(30):
+        for _ in range(100):
             a = await self.call("get_history",peer_id=42,limit=50,before_id=cursor)
             self.assertLessEqual(len(encode_response(a)), MAX_BYTES)
             self.assertTrue(all(m["text_truncated"] for m in a["messages"]))

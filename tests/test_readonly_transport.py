@@ -18,9 +18,9 @@ class ReadOnlyTransportTests(unittest.IsolatedAsyncioTestCase):
         response = await self.rpc('tools/list')
         tools = response.json()['result']['tools']
         self.assertEqual({t['name'] for t in tools},
-        {'list_dialogs','scan_updates','get_history','search_messages','get_reply_context',
+        {'get_capabilities','list_dialogs','scan_updates','get_history','search_messages','get_reply_context',
          'list_forum_topics','get_forum_topic','view_photo','get_audio','read_document','download_attachment',
-         'transcribe_audio'})
+         'transcribe_audio','find_dialogs','get_attachment_info','read_attachment_range'})
         self.assertNotIn('read_channel', {t['name'] for t in tools})
         self.assertNotIn('list_public_channels', {t['name'] for t in tools})
         self.assertTrue(all(t['annotations']['readOnlyHint'] for t in tools))
@@ -84,17 +84,19 @@ class OptInTargetedChannelWriteTransportTests(unittest.IsolatedAsyncioTestCase):
         tools = response.json()['result']['tools']
         names = {tool['name'] for tool in tools}
         self.assertEqual(names, {
-            'list_dialogs', 'get_history', 'search_messages', 'get_reply_context',
+            'get_capabilities', 'list_dialogs', 'get_history', 'search_messages', 'get_reply_context',
             'list_forum_topics', 'get_forum_topic', 'scan_updates', 'view_photo', 'download_attachment',
             'get_audio', 'read_document', 'transcribe_audio', 'send_message', 'send_media',
-            'read_channel', 'list_public_channels',
+            'read_channel', 'list_public_channels', 'find_dialogs', 'get_attachment_info', 'read_attachment_range',
+            'forward_message','begin_document_upload','append_document_upload','send_uploaded_document','cancel_document_upload',
         })
         listing = next(tool for tool in tools if tool['name'] == 'list_public_channels')
         history = next(tool for tool in tools if tool['name'] == 'get_history')
         self.assertTrue(listing['annotations']['readOnlyHint'])
         self.assertEqual(listing['_meta'], history['_meta'])
         send_tools = {tool['name']: tool for tool in tools
-                      if tool['name'] in {'send_message', 'send_media'}}
-        self.assertEqual(set(send_tools), {'send_message', 'send_media'})
+                      if not tool['annotations']['readOnlyHint']}
+        self.assertEqual(set(send_tools), {'send_message', 'send_media', 'forward_message', 'begin_document_upload',
+                                          'append_document_upload', 'send_uploaded_document', 'cancel_document_upload'})
         self.assertTrue(all(tool['_meta']['securitySchemes'][0]['scopes'] ==
                             ['telegram:read', 'telegram:send'] for tool in send_tools.values()))
