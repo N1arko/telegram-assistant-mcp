@@ -19,7 +19,7 @@ from telegram_assistant.auth_diagnostics import Auth401Diagnostics
 from telegram_assistant.server import RequestLimits, build_app, build_mcp
 from telegram_assistant.service import MAX_BYTES, SCOPES, Service
 from telegram_assistant.media import (AudioResult, ImageResult, MAX_AUDIO_RESPONSE_BYTES,
-                                      MAX_MEDIA_RESPONSE_BYTES)
+                                      MAX_MEDIA_RESPONSE_BYTES, TranscriptionConfig)
 from test_service import Fake
 
 
@@ -401,6 +401,52 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         transcribe.assert_not_awaited()
         self.fake.send.assert_not_awaited()
         self.fake.send_media_files.assert_not_awaited()
+
+    async def test_transcription_pagination_over_real_mcp_http(self):
+        import shutil
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            self.skipTest("FFmpeg/FFprobe unavailable")
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(8000)
+            output.writeframes(b"\x00\x00" * 8000)
+        audio = buffer.getvalue()
+        text = ('Synthetic \U0001f600 \u0416 " \\ ' * 3000) + "final marker"
+        async def fetch(target, message_id, *, kind, destination, max_bytes):
+            self.assertEqual((target, message_id, kind), (42, 9, "audio"))
+            destination.write_bytes(audio)
+            return {"declared_mime": "audio/wav", "declared_duration": 1}
+        self.fake.fetch_media_file = AsyncMock(side_effect=fetch)
+        transcribe = AsyncMock(return_value=text)
+        self.service.transcriber = SimpleNamespace(transcribe=transcribe)
+        self.service.transcription = TranscriptionConfig("openai", "sk-synthetic-test-key-0123456789")
+        schema = next(tool["inputSchema"] for tool in (await self.rpc("tools/list")).json()["result"]["tools"]
+                      if tool["name"] == "transcribe_audio")
+        self.assertEqual(schema["properties"]["audio_offset_seconds"]["default"], 0)
+        self.assertEqual(schema["properties"]["text_offset"]["default"], 0)
+        self.assertIn("expected_audio_sha256", schema["properties"])
+        pieces, offset, digest = [], 0, None
+        while True:
+            arguments = {"peer_id":42, "message_id":9}
+            if offset:
+                arguments.update(text_offset=offset, expected_audio_sha256=digest)
+            response = await self.rpc("tools/call", {"name":"transcribe_audio", "arguments":arguments})
+            self.assertEqual(response.status_code, 200)
+            self.assertLessEqual(len(response.content), MAX_BYTES)
+            envelope = response.json()["result"]
+            self.assertFalse(envelope.get("isError", False))
+            page = json.loads(envelope["content"][0]["text"])
+            pieces.append(page["transcript"])
+            if page["complete"]:
+                break
+            self.assertGreater(page["text_next_offset"], offset)
+            offset, digest = page["text_next_offset"], page["audio_sha256"]
+        self.assertEqual("".join(pieces), text)
+        self.assertGreater(len(pieces), 1)
+        transcribe.assert_awaited_once()
+        self.fake.fetch_media_file.assert_awaited_once()
 
     async def test_document_pagination_round_trips_through_mcp_http(self):
         import hashlib

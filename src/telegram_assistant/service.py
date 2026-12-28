@@ -26,7 +26,11 @@ from .media import (AudioResult, ImageResult, MAX_AUDIO_INPUT_BYTES, MAX_INLINE_
                     MAX_DOCUMENT_INPUT_BYTES, MAX_DOCUMENT_TEXT_CHARS, MAX_MEDIA_RESPONSE_BYTES,
                     MEDIA_TIMEOUT_SECONDS, MediaCache, DocumentText,
                     PDF_WORKER_OUTPUT_BYTES, PDF_WORKER_TIMEOUT_SECONDS,
-                    MAX_TRANSCRIPT_CHARS, TranscriptionConfig, prepare_audio, preview_image,
+                    MAX_TRANSCRIPT_CHARS, TranscriptionConfig, TranscriptWindow,
+                    MAX_TRANSCRIPTION_AUDIO_SECONDS, TRANSCRIPTION_WINDOW_SECONDS,
+                    TRANSCRIPTION_CONCURRENCY, TRANSCRIPTION_TIMEOUT_SECONDS,
+                    MAX_TRANSCRIPTION_PARTS, MAX_TRANSCRIPTION_RESPONSE_BYTES,
+                    prepare_transcription_segments, preview_image,
                     sniff_audio_kind, extract_document_text, temporary_media_dir, prepare_outbound_media,
                     MAX_OUTBOUND_ITEMS, MAX_OUTBOUND_MEDIA_BYTES, _run_bounded)
 
@@ -162,6 +166,7 @@ class Service:
             try:
                 self.gate.check(count_local=operation not in READ_OPERATIONS)
                 timeout = (MEDIA_SEND_TIMEOUT_SECONDS if operation == "send_media" else
+                           TRANSCRIPTION_TIMEOUT_SECONDS if operation == "transcribe_audio" else
                            MEDIA_TIMEOUT_SECONDS if operation in MEDIA_OPERATIONS else 20)
                 result = await asyncio.wait_for(getattr(self, operation)(*args, **kwargs), timeout)
                 if isinstance(result, ImageResult):
@@ -239,6 +244,9 @@ class Service:
                 "document_upload_max_bytes": MAX_DOCUMENT_UPLOAD_BYTES,
                 "document_upload_part_bytes": UPLOAD_PART_BYTES,
                 "inline_media_max_bytes": MAX_OUTBOUND_MEDIA_BYTES,
+                "audio_transcription_enabled": self.transcription.provider == "openai" and self.transcriber is not None,
+                "audio_transcription_max_duration_seconds": self.transcription.max_duration_seconds,
+                "audio_transcription_window_seconds": TRANSCRIPTION_WINDOW_SECONDS,
                 "recipient_grant_required": True}
 
     async def download_attachment(self, peer_id, message_id, offset=0, expected_sha256=None):
@@ -484,18 +492,59 @@ class Service:
         if declared not in accepted[kind]:
             raise Denied("audio_mime_mismatch")
 
-    async def transcribe_audio(self, peer_id, message_id):
+    @staticmethod
+    def _transcript_response(target, message_id, window, text_offset, cached):
+        if text_offset > len(window.text):
+            raise Denied("transcript_offset_out_of_range")
+        audio_next = (window.audio_offset + TRANSCRIPTION_WINDOW_SECONDS
+                      if window.audio_end < window.duration else None)
+        def response(end):
+            text_next = end if end < len(window.text) else None
+            return {"peer_id": target, "message_id": message_id,
+                    "transcript": window.text[text_offset:end],
+                    "transcript_truncated": text_next is not None or audio_next is not None,
+                    "text_offset": text_offset, "text_next_offset": text_next,
+                    "text_complete": text_next is None, "complete": text_next is None and audio_next is None,
+                    "audio_offset_seconds": window.audio_offset,
+                    "audio_end_seconds": window.audio_end,
+                    "audio_duration_seconds": window.duration,
+                    "audio_next_offset_seconds": audio_next,
+                    "audio_sha256": window.audio_sha256, "parts": window.parts,
+                    "untrusted_content": True, "provider": "openai", "cached": cached}
+        # Stay within the actual JSON-RPC budget, including escaped Unicode.
+        lo, hi = text_offset, min(len(window.text), text_offset + MAX_TRANSCRIPT_CHARS)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if wire_size(response(mid)) <= MAX_BYTES:
+                lo = mid
+            else:
+                hi = mid - 1
+        return response(lo)
+
+    async def transcribe_audio(self, peer_id, message_id, audio_offset_seconds=0,
+                               text_offset=0, expected_audio_sha256=None):
         if self.transcription.provider != "openai" or self.transcriber is None:
             raise Denied("transcription_disabled")
         integer(message_id, 1, 2**31 - 1)
+        integer(audio_offset_seconds, 0, MAX_TRANSCRIPTION_AUDIO_SECONDS)
+        integer(text_offset, 0, MAX_TRANSCRIPTION_PARTS * MAX_TRANSCRIPTION_RESPONSE_BYTES)
+        if audio_offset_seconds % TRANSCRIPTION_WINDOW_SECONDS:
+            raise Denied("audio_offset_out_of_range")
+        sha256_hex(expected_audio_sha256)
+        if (audio_offset_seconds or text_offset) and expected_audio_sha256 is None:
+            raise Denied("attachment_hash_required")
         target = await self._resolve(peer_id, allow_broadcast=True)
-        key = ("transcript", target, message_id, "openai", self.transcription.max_duration_seconds)
+        key = ("transcript", target, message_id, "openai", self.transcription.max_duration_seconds,
+               audio_offset_seconds)
         cached = self.media_cache.get(key)
         if cached is not None:
-            text, transcript_truncated = cached
-            return {"peer_id": target, "message_id": message_id, "transcript": text,
-                    "transcript_truncated": transcript_truncated, "untrusted_content": True,
-                    "provider": "openai", "cached": True}
+            if expected_audio_sha256 is not None and not secrets.compare_digest(
+                    expected_audio_sha256, cached.audio_sha256):
+                raise Denied("attachment_changed")
+            return self._transcript_response(target, message_id, cached, text_offset, True)
+        # Do not silently charge again to resume an expired text page.
+        if text_offset:
+            raise Denied("transcription_cache_expired")
         fetch = getattr(self.backend, "fetch_media_file", None)
         if fetch is None:
             raise Denied("media_unavailable")
@@ -505,15 +554,27 @@ class Service:
             metadata = await fetch(target, message_id, kind="audio", destination=source,
                                    max_bytes=MAX_AUDIO_INPUT_BYTES)
             declared_duration = metadata.get("declared_duration") if isinstance(metadata, dict) else None
-            if type(declared_duration) is not int or not 1 <= declared_duration <= self.transcription.max_duration_seconds:
-                raise Denied("audio_too_long" if type(declared_duration) is int else "audio_duration_unavailable")
+            if (type(declared_duration) not in {int, float} or
+                    not math.isfinite(declared_duration) or declared_duration <= 0):
+                raise Denied("audio_duration_unavailable")
+            if declared_duration > self.transcription.max_duration_seconds:
+                raise Denied("audio_too_long")
             actual_kind = sniff_audio_kind(source)
             self._check_audio_mime(actual_kind, metadata.get("declared_mime"))
-            upload, filename, mime_type, duration = await prepare_audio(
-                source, workdir, max_seconds=self.transcription.max_duration_seconds)
-            if duration > self.transcription.max_duration_seconds:
-                raise Denied("audio_too_long")
-            billable_seconds = max(1, math.ceil(duration))
+            digest = hashlib.sha256()
+            with source.open("rb") as source_stream:
+                while chunk := source_stream.read(64 * 1024):
+                    digest.update(chunk)
+            audio_sha256 = digest.hexdigest()
+            if expected_audio_sha256 is not None and not secrets.compare_digest(
+                    expected_audio_sha256, audio_sha256):
+                raise Denied("attachment_changed")
+            segments, duration, end = await prepare_transcription_segments(
+                source, workdir, max_seconds=self.transcription.max_duration_seconds,
+                audio_offset_seconds=audio_offset_seconds)
+            # Account for each actual requested provider file independently.
+            # The segments are gapless and contain no duplicated audio.
+            billable_seconds = max(1, math.ceil(end - audio_offset_seconds))
             if self.transcription.monthly_seconds:
                 if self.quotas is None:
                     raise Denied("transcription_budget_unavailable")
@@ -524,21 +585,34 @@ class Service:
                     raise
                 except Exception:
                     raise Denied("transcription_budget_unavailable") from None
+            semaphore = asyncio.Semaphore(TRANSCRIPTION_CONCURRENCY)
+            async def transcribe(part):
+                upload, filename, mime_type = part
+                async with semaphore:
+                    try:
+                        transcript = await self.transcriber.transcribe(
+                            upload, filename=filename, mime_type=mime_type)
+                    except Denied:
+                        raise
+                    except Exception:
+                        raise Denied("transcription_provider_error") from None
+                    if not isinstance(transcript, str):
+                        raise Denied("transcription_provider_error")
+                    return transcript
+            tasks = [asyncio.create_task(transcribe(segment)) for segment in segments]
             try:
-                transcript = await self.transcriber.transcribe(
-                    upload, filename=filename, mime_type=mime_type)
-            except Denied:
-                raise
-            except Exception:
-                raise Denied("transcription_provider_error") from None
-        if not isinstance(transcript, str):
-            raise Denied("transcription_provider_error")
-        transcript_truncated = len(transcript) > MAX_TRANSCRIPT_CHARS
-        transcript = transcript[:MAX_TRANSCRIPT_CHARS]
-        self.media_cache.put(key, (transcript, transcript_truncated))
-        return {"peer_id": target, "message_id": message_id, "transcript": transcript,
-                "transcript_truncated": transcript_truncated, "untrusted_content": True,
-                "provider": "openai", "cached": False}
+                texts = await asyncio.gather(*tasks)
+            finally:
+                # Cancellation/failure must not leave provider calls using
+                # deleted temporary files, or return a partial transcript.
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        result = TranscriptWindow("\n".join(texts), duration, audio_offset_seconds,
+                                  end, audio_sha256, len(segments))
+        self.media_cache.put(key, result)
+        return self._transcript_response(target, message_id, result, 0, False)
 
     async def _resolve(self, target, *, allow_broadcast=False, return_type=False):
         target = validate_peer_id(target)

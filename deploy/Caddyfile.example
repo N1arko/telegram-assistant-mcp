@@ -8,7 +8,7 @@ telegram-mcp.example.net {
         reverse_proxy assistant:8876 {
             transport http {
                 dial_timeout 5s
-                response_header_timeout 30s
+                response_header_timeout 150s
             }
         }
     }

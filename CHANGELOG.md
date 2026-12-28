@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5 — 2026-12-28
+
+- Separate the opt-in OpenAI transcription duration cap (60 minutes/20 MiB) from native playback and media-send limits. Ten-minute windows are processed as consecutive bounded segments, with ordered transcript assembly, explicit completion and hash-verified continuation; no silent text clipping.
+- Preserve exact-message OAuth scope, monthly seconds reservation, cache-only text pagination and provider-only transcription. Add synthetic long-voice and continuation tests and document proxy deadlines.
+
 ## 0.1.4 — 2026-12-28
 
 - Add bounded chat-title search and original attachment metadata/range transfer (up to 4 GiB, optional 1 MiB range; no full-file refetch or public URLs).

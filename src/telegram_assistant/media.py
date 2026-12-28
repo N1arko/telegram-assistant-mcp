@@ -15,6 +15,7 @@ import tempfile
 import time
 import unicodedata
 import zipfile
+import wave
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 from io import BytesIO
@@ -31,6 +32,15 @@ MAX_IMAGE_PREVIEW_BYTES = 256 * 1024
 MAX_AUDIO_INPUT_BYTES = 20 * 1024 * 1024
 MAX_INLINE_AUDIO_BYTES = 2 * 1024 * 1024
 MAX_AUDIO_SECONDS = 300
+# Transcription has its own opt-in bounds; outbound media retain the
+# independent five-minute limit, native get_audio retains its 2 MiB limit.
+MAX_TRANSCRIPTION_AUDIO_SECONDS = 3600
+TRANSCRIPTION_WINDOW_SECONDS = 600
+TRANSCRIPTION_SEGMENT_SECONDS = 200
+TRANSCRIPTION_PCM_RATE = 16000
+TRANSCRIPTION_CONCURRENCY = 3
+MAX_TRANSCRIPTION_PARTS = 4  # Three nominal parts plus possible codec padding.
+TRANSCRIPTION_TIMEOUT_SECONDS = 120
 MAX_AUDIO_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_DOCUMENT_INPUT_BYTES = 8 * 1024 * 1024
 MAX_DOCUMENT_TEXT_CHARS = 6_000
@@ -541,7 +551,7 @@ class TranscriptionConfig:
     provider: str = "off"
     key: str | None = field(default=None, repr=False)
     monthly_seconds: int = 0
-    max_duration_seconds: int = MAX_AUDIO_SECONDS
+    max_duration_seconds: int = MAX_TRANSCRIPTION_AUDIO_SECONDS
 
     def __post_init__(self):
         if self.provider not in {"off", "openai"}:
@@ -549,7 +559,7 @@ class TranscriptionConfig:
         if type(self.monthly_seconds) is not int or not 0 <= self.monthly_seconds <= 31 * 24 * 3600:
             raise Denied("invalid_transcription_config")
         if (type(self.max_duration_seconds) is not int or
-                not 1 <= self.max_duration_seconds <= MAX_AUDIO_SECONDS):
+                not 1 <= self.max_duration_seconds <= MAX_TRANSCRIPTION_AUDIO_SECONDS):
             raise Denied("invalid_transcription_config")
         if self.provider == "openai":
             if (not isinstance(self.key, str) or not 20 <= len(self.key) <= 4096 or
@@ -557,6 +567,16 @@ class TranscriptionConfig:
                 raise Denied("invalid_transcription_config")
         elif self.key is not None:
             raise Denied("invalid_transcription_config")
+
+
+@dataclass(frozen=True)
+class TranscriptWindow:
+    text: str
+    duration: float
+    audio_offset: int
+    audio_end: float
+    audio_sha256: str
+    parts: int
 
 
 class MediaCache:
@@ -571,6 +591,8 @@ class MediaCache:
     def _size(value):
         if isinstance(value, ImageResult):
             return len(value.data)
+        if isinstance(value, TranscriptWindow):
+            return len(value.text.encode("utf-8")) + 256
         if isinstance(value, str):
             return len(value.encode("utf-8"))
         if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str):
@@ -828,6 +850,73 @@ async def prepare_audio(path: Path, workdir: Path, *, max_seconds=MAX_AUDIO_SECO
     return output, name, mime, remux_duration
 
 
+async def prepare_transcription_segments(path: Path, workdir: Path, *, max_seconds: int,
+                                         audio_offset_seconds: int = 0):
+    """Decode only a bounded consecutive window and partition every PCM sample.
+
+    Keep the direct original/remux path for ordinary short audio. Longer files
+    use canonical 16 kHz mono WAV parts; each part covers the adjacent samples
+    of a single continuous decode. No provider or speech model runs here.
+    """
+    size = path.stat().st_size
+    if size <= 0 or size > MAX_AUDIO_INPUT_BYTES:
+        raise Denied("audio_too_large")
+    kind = sniff_audio_kind(path)
+    duration, _, _ = await _verified_audio(path, kind, max_seconds)
+    if audio_offset_seconds >= duration:
+        raise Denied("audio_offset_out_of_range")
+    if duration <= MAX_AUDIO_SECONDS and audio_offset_seconds == 0:
+        upload, filename, mime, verified_duration = await prepare_audio(
+            path, workdir, max_seconds=max_seconds)
+        return [(upload, filename, mime)], verified_duration, verified_duration
+
+    end = min(duration, audio_offset_seconds + TRANSCRIPTION_WINDOW_SECONDS)
+    window = end - audio_offset_seconds
+    pcm = workdir / "transcription-window.pcm"
+    # The input is already signature/codec/duration-checked. Seek accurately by
+    # decoding the input; cap duration, output size, threads, protocols and time.
+    # At most ~19.2 MB PCM plus ~19.2 MB of WAV parts and the <=20 MiB input
+    # fit within the example container's 64 MiB temporary filesystem.
+    expected_bytes = math.ceil(window * TRANSCRIPTION_PCM_RATE) * 2
+    await _run_bounded([
+        _ffmpeg_binary(), "-nostdin", "-v", "error", "-y", "-threads", "1",
+        "-protocol_whitelist", "file,pipe", "-i", str(path),
+        "-ss", str(audio_offset_seconds), "-t", f"{window:.9f}",
+        "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(TRANSCRIPTION_PCM_RATE),
+        "-c:a", "pcm_s16le", "-f", "s16le", "-fs", str(expected_bytes + 64000),
+        str(pcm)], timeout=30, max_stdout=1024)
+    total = pcm.stat().st_size
+    # Small codec/padding differences are expected, but never silently accept
+    # a substantial missing tail or an overlarge decode. The exact decoded
+    # sample count, not nominal times, drives all local segment boundaries.
+    if (total <= 0 or total % 2 or
+            abs(total - expected_bytes) > min(expected_bytes // 10, 16000)):
+        raise Denied("audio_duration_mismatch")
+    parts = []
+    max_frames = TRANSCRIPTION_SEGMENT_SECONDS * TRANSCRIPTION_PCM_RATE
+    remaining = total // 2
+    with pcm.open("rb") as source:
+        while remaining:
+            frames = min(remaining, max_frames)
+            payload = source.read(frames * 2)
+            if len(payload) != frames * 2:
+                raise Denied("invalid_media")
+            output = workdir / f"transcription-part-{len(parts) + 1}.wav"
+            with wave.open(str(output), "wb") as dest:
+                dest.setnchannels(1)
+                dest.setsampwidth(2)
+                dest.setframerate(TRANSCRIPTION_PCM_RATE)
+                dest.writeframes(payload)
+            parts.append((output, output.name, "audio/wav"))
+            remaining -= frames
+        if source.read(1):
+            raise Denied("invalid_media")
+    pcm.unlink()
+    if len(parts) > MAX_TRANSCRIPTION_PARTS:
+        raise Denied("audio_duration_mismatch")
+    return parts, duration, end
+
+
 async def preview_image(path: Path) -> ImageResult:
     size = path.stat().st_size
     if size <= 0 or size > MAX_IMAGE_INPUT_BYTES:
@@ -877,7 +966,7 @@ class OpenAITranscriber:
             import httpx
             http = httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=5, read=45, write=25, pool=5),
-                limits=httpx.Limits(max_connections=2, max_keepalive_connections=1),
+                limits=httpx.Limits(max_connections=TRANSCRIPTION_CONCURRENCY, max_keepalive_connections=2),
                 follow_redirects=False, trust_env=False)
         self.http = http
 

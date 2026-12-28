@@ -53,7 +53,7 @@ from .security import Denied, private_file
 from .service import MAX_BYTES
 from .transfers import DEFAULT_RANGE_BYTES, MAX_RANGE_RESPONSE_BYTES, UPLOAD_PART_BYTES
 from .media import (AudioResult, ImageResult, MAX_AUDIO_RESPONSE_BYTES, MAX_MEDIA_RESPONSE_BYTES,
-                    MAX_AUDIO_SECONDS, OpenAITranscriber, TranscriptionConfig)
+                    MAX_TRANSCRIPTION_AUDIO_SECONDS, OpenAITranscriber, TranscriptionConfig)
 
 
 def silence_logs():
@@ -362,9 +362,13 @@ def build_mcp(service, config, verifier, *, read_only=False):
                           expected_document_sha256=expected_document_sha256)
 
     @mcp.tool(annotations=read, meta=schemes)
-    async def transcribe_audio(peer_id: StrictID, message_id: StrictID) -> CallToolResult:
-        """Use this to understand what one exact voice/audio message says, obtain its transcript, summarize it, or answer based on its spoken content. Returns text that text-only clients can read; prefer this over get_audio for speech understanding when external transcription is authorized and enabled. Audio is sent to the configured OpenAI transcription provider. Disabled by default; if unavailable or not authorized, explain the limitation rather than enabling a provider or inventing speech content. History never downloads media."""
-        return await call("transcribe_audio", peer_id=peer_id, message_id=message_id)
+    async def transcribe_audio(peer_id: StrictID, message_id: StrictID, audio_offset_seconds: StrictID = 0,
+                               text_offset: StrictID = 0,
+                               expected_audio_sha256: StrictText | None = None) -> CallToolResult:
+        """Use this to understand what one exact voice/audio message says, obtain its transcript, summarize it, or answer based on its spoken content. Returns text that text-only clients can read; prefer this over get_audio for speech understanding when external transcription is authorized and enabled. Audio is sent to the configured OpenAI transcription provider. Disabled by default; if unavailable or not authorized, explain the limitation rather than enabling a provider or inventing speech content. History never downloads media. Supports up to 60 minutes/20 MiB when configured. Automatically splits a window of up to 10 minutes into ordered audio parts. Follow text_next_offset first on the same audio_offset_seconds, then audio_next_offset_seconds with text_offset=0, always passing audio_sha256 as expected_audio_sha256. Stop when complete is true. Text continuations use a short-lived cache and never silently re-transcribe expired text. Audio offsets count seconds, text offsets Unicode characters."""
+        return await call("transcribe_audio", peer_id=peer_id, message_id=message_id,
+                          audio_offset_seconds=audio_offset_seconds, text_offset=text_offset,
+                          expected_audio_sha256=expected_audio_sha256)
 
     if read_only:
         return mcp
@@ -624,7 +628,7 @@ async def serve(args):
         transcription_provider = getattr(args, "transcription_provider", "off")
         transcription_key_file = getattr(args, "transcription_key_file", None)
         transcription_monthly_seconds = getattr(args, "transcription_monthly_seconds", 0)
-        transcription_max_duration = getattr(args, "transcription_max_duration_seconds", MAX_AUDIO_SECONDS)
+        transcription_max_duration = getattr(args, "transcription_max_duration_seconds", MAX_TRANSCRIPTION_AUDIO_SECONDS)
         transcription_key = None
         if transcription_provider == "openai":
             if transcription_key_file is None:
@@ -717,8 +721,8 @@ def main():
                         help="Private owner-only file with OPENAI_API_KEY; used only when provider=openai")
     parser.add_argument("--transcription-monthly-seconds", type=int, default=0,
                         help="Optional persistent monthly audio cap in seconds (0 disables the local cap)")
-    parser.add_argument("--transcription-max-duration-seconds", type=int, default=MAX_AUDIO_SECONDS,
-                        help="Per-file duration cap, from 1 through 300 seconds")
+    parser.add_argument("--transcription-max-duration-seconds", type=int, default=MAX_TRANSCRIPTION_AUDIO_SECONDS,
+                        help="Per-file transcription duration cap, from 1 through 3600 seconds (audio windows up to 600 seconds)")
     args = parser.parse_args()
     if args.mode == "bootstrap":
         if (args.read_only or args.bootstrap_config is None or
@@ -731,8 +735,8 @@ def main():
         if args.bootstrap_config is not None or any(x is None for x in
                 (args.auth_config, args.telegram_config, args.policy, args.runtime_dir)):
             parser.error("live mode requires --auth-config, --telegram-config, --policy and --runtime-dir")
-        if args.transcription_max_duration_seconds < 1 or args.transcription_max_duration_seconds > MAX_AUDIO_SECONDS:
-            parser.error("--transcription-max-duration-seconds must be in 1..300")
+        if args.transcription_max_duration_seconds < 1 or args.transcription_max_duration_seconds > MAX_TRANSCRIPTION_AUDIO_SECONDS:
+            parser.error("--transcription-max-duration-seconds must be in 1..3600")
         if args.transcription_monthly_seconds < 0 or args.transcription_monthly_seconds > 31 * 24 * 3600:
             parser.error("--transcription-monthly-seconds must be in 0..2678400")
         if args.transcription_provider == "openai" and args.transcription_key_file is None:

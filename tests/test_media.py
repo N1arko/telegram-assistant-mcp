@@ -300,7 +300,7 @@ class MediaServiceTests(unittest.IsolatedAsyncioTestCase):
         service = Service(backend)
         token = SCOPES.set(frozenset({"telegram:send"}))
         try:
-            for operation in ("get_audio", "read_document"):
+            for operation in ("get_audio", "read_document", "transcribe_audio"):
                 self.assertEqual(await service.invoke(operation, peer_id=42, message_id=1),
                                  {"error": "unauthorized"})
             backend.resolve.assert_not_awaited()
@@ -573,6 +573,94 @@ class MediaServiceBudgetTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         SCOPES.reset(self.scope)
         self.tmp.cleanup()
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/FFprobe unavailable")
+    async def test_long_voice_gapless_ordered_parts_budget_cache_and_text_continuation(self):
+        source = Path(self.tmp.name) / "source.ogg"
+        ffmpeg("-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "518.34",
+               "-c:a", "libopus", "-b:a", "16k", "-f", "ogg", str(source))
+        backend = MediaBackend(source.read_bytes(), {"declared_duration": 518.34, "declared_mime": "audio/ogg"})
+        quotas = Quotas(Path(self.tmp.name) / "state" / "quotas.sqlite")
+        frames, uploads = {}, []
+        async def provider(path, *, filename, mime_type):
+            self.assertEqual(mime_type, "audio/wav")
+            index = int(filename.split("-")[-1].split(".")[0])
+            with wave.open(str(path), "rb") as file:
+                self.assertEqual((file.getnchannels(), file.getframerate(), file.getsampwidth()), (1, 16000, 2))
+                frames[index] = file.getnframes()
+            # Deliberately finish out of order; transcript must remain ordered.
+            await asyncio.sleep((4-index)*0.001)
+            uploads.append(index)
+            return str(index) + "Я"*5000
+        service = Service(backend, quotas=quotas, gate=RateGate(limit=100),
+                          transcription=TranscriptionConfig("openai", "sk-unit-test-key-123456789",
+                                                            monthly_seconds=519),
+                          transcriber=NS(transcribe=provider))
+        result = await service.invoke("transcribe_audio", peer_id=42, message_id=1)
+        self.assertEqual(result["parts"], 3)
+        self.assertEqual(frames[1], 200*16000)
+        self.assertEqual(frames[2], 200*16000)
+        self.assertAlmostEqual(sum(frames.values())/16000, 518.34, places=2)
+        self.assertEqual(uploads, [3,2,1])
+        self.assertIsNone(result["audio_next_offset_seconds"])
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["transcript_truncated"])
+        next_page = await service.invoke("transcribe_audio", peer_id=42, message_id=1,
+                                         text_offset=result["text_next_offset"],
+                                         expected_audio_sha256=result["audio_sha256"])
+        self.assertTrue(next_page["complete"])
+        self.assertTrue(next_page["cached"])
+        self.assertEqual(result["transcript"] + next_page["transcript"],
+                         "\n".join(str(i)+"Я"*5000 for i in range(1,4)))
+        self.assertEqual(backend.fetch_calls, 1)
+        self.assertEqual(quotas.db.execute("SELECT seconds FROM transcription_usage").fetchone()[0], 519)
+        quotas.close()
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/FFprobe unavailable")
+    async def test_longer_than_window_resumes_audio_and_rejects_changed_hash(self):
+        source = Path(self.tmp.name) / "source.ogg"
+        ffmpeg("-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "605",
+               "-c:a", "libopus", "-b:a", "16k", "-f", "ogg", str(source))
+        backend = MediaBackend(source.read_bytes(), {"declared_duration": 605, "declared_mime": "audio/ogg"})
+        transcriber = FakeTranscriber("synthetic")
+        service = Service(backend, transcription=TranscriptionConfig("openai", "sk-unit-test-key-123456789"),
+                          transcriber=transcriber, gate=RateGate(limit=100))
+        result = await service.invoke("transcribe_audio", peer_id=42, message_id=1)
+        self.assertEqual(result["audio_next_offset_seconds"], 600)
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["text_complete"])
+        self.assertEqual(result["parts"], 3)
+        self.assertEqual(await service.invoke("transcribe_audio", peer_id=42, message_id=1,
+                                              audio_offset_seconds=600, expected_audio_sha256="0"*64),
+                         {"error": "attachment_changed"})
+        self.assertEqual(len(transcriber.calls), 3)
+        remainder = await service.invoke("transcribe_audio", peer_id=42, message_id=1,
+                                         audio_offset_seconds=600, expected_audio_sha256=result["audio_sha256"])
+        self.assertTrue(remainder["complete"])
+        self.assertEqual(remainder["parts"], 1)
+        self.assertEqual(len(transcriber.calls), 4)
+        frames = []
+        for _, _, _, data in transcriber.calls:
+            with wave.open(BytesIO(data), "rb") as wav:
+                frames.append(wav.getnframes())
+        self.assertEqual(frames[:3], [200*16000]*3)
+        self.assertAlmostEqual(sum(frames)/16000, 605, places=2)
+        self.assertEqual(await service.invoke("transcribe_audio", peer_id=42, message_id=9,
+                                             text_offset=1, expected_audio_sha256=result["audio_sha256"]),
+                         {"error": "transcription_cache_expired"})
+        self.assertEqual(len(transcriber.calls), 4)
+
+    async def test_configurable_duration_still_blocks_overlimit_before_provider(self):
+        backend = MediaBackend(b"fake audio", {"declared_duration": 518, "declared_mime": "audio/ogg"})
+        transcriber = FakeTranscriber()
+        service = Service(backend, transcription=TranscriptionConfig("openai", "sk-unit-test-key-123456789",
+                                                            max_duration_seconds=300),
+                          transcriber=transcriber)
+        self.assertEqual(await service.invoke("transcribe_audio", peer_id=42, message_id=17),
+                         {"error":"audio_too_long"})
+        self.assertEqual(transcriber.calls, [])
+        with self.assertRaises(Denied):
+            TranscriptionConfig("openai", "sk-unit-test-key-123456789", max_duration_seconds=3601)
 
     async def test_zero_local_monthly_cap_uses_provider_without_quota_database(self):
         source = Path(self.tmp.name) / "source.wav"
