@@ -30,6 +30,7 @@ from .media import (AudioResult, ImageResult, MAX_AUDIO_INPUT_BYTES, MAX_INLINE_
 SCOPES: ContextVar[frozenset[str]] = ContextVar("telegram_assistant_scopes", default=frozenset())
 MAX_BYTES = 48 * 1024
 EXACT_POST_TEXT_CHARS = 4000
+MESSAGE_TEXT_CHARS = 4096
 MEDIA_SEND_TIMEOUT_SECONDS = 120
 READ_OPERATIONS = frozenset({
     "list_dialogs", "get_history", "search_messages", "get_reply_context",
@@ -714,14 +715,14 @@ class Service:
         return bounded(payload)
 
     @staticmethod
-    def _record(message, target, *, exact_text_offset=None):
+    def _record(message, target, *, exact_text_offset=None, exact_text_limit=EXACT_POST_TEXT_CHARS):
         if exact_text_offset is None:
             text, truncated = clip(message["text"], 2000)
         else:
             full_text = str(message.get("text") or "")
             if exact_text_offset > len(full_text):
                 raise Denied("invalid_text_offset")
-            end = min(len(full_text), exact_text_offset + EXACT_POST_TEXT_CHARS)
+            end = min(len(full_text), exact_text_offset + exact_text_limit)
             text = full_text[exact_text_offset:end]
             # `text_complete` means this single response contains the whole
             # post, starting at offset zero. `text_next_offset` independently
@@ -828,7 +829,8 @@ class Service:
         target = await self._resolve(target, allow_broadcast=True)
         messages = await self.backend.history(target, limit=limit + 1, before_id=before_id, query=query)
         page = messages[:limit]
-        records = [self._record(m, target) for m in page]
+        records = [self._record(m, target, exact_text_offset=0, exact_text_limit=MESSAGE_TEXT_CHARS)
+                   for m in page]
         payload = {"messages": records, "next_before_id": None, "untrusted_content": True,
                    "order": "message_id_desc"}
         # Cursor is populated after fitting response; preserve room for it.
@@ -1022,13 +1024,30 @@ class Service:
         payload["incomplete"] = not complete
         return payload
 
-    async def get_reply_context(self, peer_id, message_id, radius=3):
+    async def get_reply_context(self, peer_id, message_id, radius=3, text_offset=0, expected_text_sha256=None):
         integer(message_id, 1, 2**31 - 1)
         integer(radius, 0, 10)
+        integer(text_offset, 0, 2**31 - 1)
+        if expected_text_sha256 is not None and (
+                not isinstance(expected_text_sha256, str) or
+                re.fullmatch(r"[0-9a-f]{64}", expected_text_sha256) is None):
+            raise Denied("invalid_text_sha256")
         target = await self._resolve(peer_id, allow_broadcast=True)
         message = await self.backend.message(target, message_id)
-        if message is None:
+        if message is None or message.get("id") != message_id:
             return {"error": "message_missing"}
+        digest = hashlib.sha256(str(message.get("text") or "").encode("utf-8")).hexdigest()
+        if expected_text_sha256 is not None and not secrets.compare_digest(digest, expected_text_sha256):
+            raise Denied("message_text_changed")
+        exact = self._record(message, target, exact_text_offset=text_offset,
+                             exact_text_limit=MESSAGE_TEXT_CHARS)
+        exact["text_sha256"] = digest
+        if text_offset:
+            # A continuation needs only its target, never extra Telegram RPCs.
+            return {"target_message_id": message_id, "messages": [exact],
+                    "replied_message": None, "forum_topic": None,
+                    "reply_state": "not_requested", "context_truncated": False,
+                    "untrusted_content": True}
         topic = None
         topic_candidate = message.get("topic_id") or message.get("reply_to")
         if (type(topic_candidate) is int and 1 <= topic_candidate <= 2**31 - 1 and
@@ -1040,7 +1059,8 @@ class Service:
                 topic = dict(found)
                 topic["title"], topic["title_truncated"] = clip(topic["title"])
         before, after = await self.backend.around(target, message_id, radius)
-        records = [self._record(m, target) for m in sorted([*before, message, *after], key=lambda m: m["id"])]
+        records = sorted([exact, *(self._record(m, target) for m in [*before, *after]
+                                   if m["id"] != message_id)], key=lambda record: record["message_id"])
         reply = None
         reply_state = "none"
         if message.get("reply_to"):
